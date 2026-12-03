@@ -1,0 +1,346 @@
+import type { Logger } from 'pino'
+import { chatKind, type Store } from '../db.js'
+
+/**
+ * Converts Baileys events into rows in our own store. Pure data mapping: no socket, no network.
+ * Kept structurally typed (not importing Baileys types) so tests can feed synthetic events.
+ */
+
+type Longish = number | string | { toNumber(): number } | null | undefined
+
+export type WAKeyLike = {
+  remoteJid?: string | null
+  remoteJidAlt?: string | null
+  fromMe?: boolean | null
+  id?: string | null
+  participant?: string | null
+  participantAlt?: string | null
+}
+
+export type WAMessageLike = {
+  key: WAKeyLike
+  message?: Record<string, any> | null
+  messageTimestamp?: Longish
+  pushName?: string | null
+  messageStubType?: number | null
+}
+
+export type ChatLike = {
+  id?: string | null
+  name?: string | null
+  unreadCount?: number | null
+  conversationTimestamp?: Longish
+  lastMessageRecvTimestamp?: number | null
+  archived?: boolean | null
+}
+
+export type ContactLike = {
+  id?: string | null
+  lid?: string | null
+  phoneNumber?: string | null
+  name?: string | null
+  notify?: string | null
+  verifiedName?: string | null
+}
+
+export type LidMappingLike = { lid: string; pn: string }
+
+export const PROTOCOL_REVOKE = 0
+export const PROTOCOL_MESSAGE_EDIT = 14
+export const STUB_REVOKE = 1
+
+export function toNum(v: Longish): number | null {
+  if (v === null || v === undefined) return null
+  if (typeof v === 'number') return v
+  if (typeof v === 'string') return Number(v) || null
+  if (typeof v === 'object' && typeof v.toNumber === 'function') return v.toNumber()
+  return null
+}
+
+const WRAPPERS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+  'editedMessage',
+  'deviceSentMessage',
+]
+
+/** Unwraps ephemeral/view-once/edited containers until we reach real content. */
+export function unwrap(message: Record<string, any> | null | undefined): Record<string, any> | null {
+  let m = message ?? null
+  for (let i = 0; i < 6 && m; i++) {
+    const w = WRAPPERS.find((k) => m?.[k]?.message)
+    if (!w) break
+    m = m[w].message
+  }
+  return m
+}
+
+const SKIP_TYPES = new Set(['senderKeyDistributionMessage', 'messageContextInfo', 'reactionMessage', 'keepInChatMessage', 'pollUpdateMessage'])
+
+const MEDIA_TYPES: Record<string, string> = {
+  imageMessage: 'image',
+  videoMessage: 'video',
+  audioMessage: 'audio',
+  documentMessage: 'document',
+  stickerMessage: 'sticker',
+  ptvMessage: 'video',
+}
+
+export type Extracted = { type: string; text: string | null; media: Record<string, unknown> | null }
+
+/** Returns null for content we do not store (reactions, key distribution, protocol messages). */
+export function extractContent(message: Record<string, any> | null | undefined): Extracted | null {
+  const m = unwrap(message)
+  if (!m) return null
+  const key = Object.keys(m).find((k) => !SKIP_TYPES.has(k) && m[k] !== null && m[k] !== undefined)
+  if (!key || key === 'protocolMessage') return null
+  const body = m[key]
+  if (key === 'conversation') return { type: 'text', text: String(body), media: null }
+  if (key === 'extendedTextMessage') return { type: 'text', text: body?.text ?? null, media: null }
+  if (MEDIA_TYPES[key]) {
+    const media: Record<string, unknown> = {
+      mimetype: body?.mimetype ?? null,
+      size: toNum(body?.fileLength) ?? null,
+    }
+    if (body?.seconds) media.seconds = body.seconds
+    if (body?.width) media.width = body.width
+    if (body?.height) media.height = body.height
+    if (body?.ptt) media.voiceNote = true
+    if (body?.fileName) media.fileName = body.fileName
+    if (body?.pageCount) media.pages = body.pageCount
+    const caption = body?.caption ?? null
+    return { type: MEDIA_TYPES[key] as string, text: caption, media }
+  }
+  if (key === 'locationMessage' || key === 'liveLocationMessage') {
+    return { type: 'location', text: [body?.name, body?.address].filter(Boolean).join(' — ') || null, media: null }
+  }
+  if (key === 'contactMessage') return { type: 'contact', text: body?.displayName ?? null, media: null }
+  if (key === 'contactsArrayMessage') return { type: 'contacts', text: body?.displayName ?? null, media: null }
+  if (key.startsWith('pollCreationMessage')) {
+    const opts = Array.isArray(body?.options) ? body.options.map((o: any) => o?.optionName).filter(Boolean) : []
+    return { type: 'poll', text: [body?.name, ...opts].filter(Boolean).join(' | ') || null, media: null }
+  }
+  if (key === 'buttonsResponseMessage') return { type: 'text', text: body?.selectedDisplayText ?? null, media: null }
+  if (key === 'listResponseMessage') return { type: 'text', text: body?.title ?? null, media: null }
+  if (key === 'templateButtonReplyMessage') return { type: 'text', text: body?.selectedDisplayText ?? null, media: null }
+  return { type: key.replace(/Message$/, ''), text: null, media: null }
+}
+
+function isLid(jid: string | null | undefined): jid is string {
+  return !!jid && jid.endsWith('@lid')
+}
+
+function isPn(jid: string | null | undefined): jid is string {
+  return !!jid && jid.endsWith('@s.whatsapp.net')
+}
+
+/** Strips the device part: "123:4@s.whatsapp.net" -> "123@s.whatsapp.net". */
+export function normalizeJid(jid: string | null | undefined): string | null {
+  if (!jid) return null
+  const [user = '', server = ''] = jid.split('@')
+  const bare = user.split(':')[0]
+  return server ? `${bare}@${server}` : bare ?? null
+}
+
+export class Ingestor {
+  constructor(
+    private readonly store: Store,
+    private readonly log?: Logger,
+  ) {}
+
+  private mapPair(a: string | null | undefined, b: string | null | undefined): void {
+    const x = normalizeJid(a)
+    const y = normalizeJid(b)
+    if (isLid(x) && isPn(y)) this.store.setLidMapping(x, y)
+    else if (isPn(x) && isLid(y)) this.store.setLidMapping(y, x)
+  }
+
+  onLidMapping(maps: LidMappingLike[]): void {
+    this.store.transaction(() => {
+      for (const m of maps) this.mapPair(m.lid, m.pn)
+    })
+  }
+
+  onChats(chats: ChatLike[]): void {
+    this.store.transaction(() => {
+      for (const c of chats) this.chat(c)
+    })
+  }
+
+  private chat(c: ChatLike): void {
+    const jid = normalizeJid(c.id)
+    if (!jid || jid === 'status@broadcast') return
+    const lastTs = toNum(c.conversationTimestamp) ?? c.lastMessageRecvTimestamp ?? null
+    this.store.upsertChat({
+      jid,
+      name: chatKind(jid) === 'group' ? c.name ?? null : c.name ?? null,
+      unread: c.unreadCount ?? null,
+      lastTs,
+      archived: c.archived ?? null,
+    })
+  }
+
+  onChatsDelete(jids: string[]): void {
+    for (const j of jids) {
+      const jid = normalizeJid(j)
+      if (jid) this.store.deleteChat(jid)
+    }
+  }
+
+  onContacts(contacts: ContactLike[]): void {
+    this.store.transaction(() => {
+      for (const c of contacts) {
+        const jid = normalizeJid(c.id)
+        if (!jid) continue
+        const lid = normalizeJid(c.lid) ?? (isLid(jid) ? jid : null)
+        const pn = normalizeJid(c.phoneNumber) ?? (isPn(jid) ? jid : null)
+        if (lid && pn) this.store.setLidMapping(lid, pn)
+        this.store.upsertContact({ jid, lid, pn, name: c.name ?? null, notify: c.notify ?? null, verifiedName: c.verifiedName ?? null })
+      }
+    })
+  }
+
+  onHistorySet(ev: { chats?: ChatLike[]; contacts?: ContactLike[]; messages?: WAMessageLike[]; lidPnMappings?: LidMappingLike[] }): void {
+    if (ev.lidPnMappings?.length) this.onLidMapping(ev.lidPnMappings)
+    if (ev.contacts?.length) this.onContacts(ev.contacts)
+    if (ev.chats?.length) this.onChats(ev.chats)
+    if (ev.messages?.length) this.onMessages(ev.messages)
+    this.log?.info(
+      { chats: ev.chats?.length ?? 0, contacts: ev.contacts?.length ?? 0, messages: ev.messages?.length ?? 0 },
+      'history chunk stored',
+    )
+  }
+
+  onMessages(messages: WAMessageLike[]): void {
+    this.store.transaction(() => {
+      for (const m of messages) this.message(m)
+    })
+  }
+
+  private message(m: WAMessageLike): void {
+    const chatJid = normalizeJid(m.key?.remoteJid)
+    const id = m.key?.id
+    if (!chatJid || !id || chatJid === 'status@broadcast') return
+    this.mapPair(m.key.remoteJid, m.key.remoteJidAlt)
+    this.mapPair(m.key.participant, m.key.participantAlt)
+
+    const content = unwrap(m.message)
+    const proto = content?.protocolMessage
+    if (proto) {
+      this.protocol(chatJid, proto, toNum(m.messageTimestamp) ?? 0)
+      return
+    }
+    if (m.messageStubType === STUB_REVOKE) {
+      this.store.markDeleted(chatJid, id)
+      return
+    }
+    const ex = extractContent(m.message)
+    if (!ex) return
+    const fromMe = !!m.key.fromMe
+    const sender = fromMe ? null : normalizeJid(m.key.participant) ?? chatJid
+    const ts = toNum(m.messageTimestamp) ?? Math.floor(Date.now() / 1000)
+    this.store.upsertMessage({
+      chatJid,
+      id,
+      fromMe,
+      sender,
+      senderName: fromMe ? null : m.pushName ?? null,
+      ts,
+      type: ex.type,
+      text: ex.text,
+      media: ex.media,
+    })
+    if (!fromMe && sender && m.pushName && chatKind(sender) === 'user') {
+      this.store.upsertContact({ jid: sender, notify: m.pushName })
+    }
+  }
+
+  private protocol(chatJid: string, proto: Record<string, any>, ts: number): void {
+    const target = proto.key?.id
+    if (!target) return
+    const type = toNum(proto.type)
+    if (type === PROTOCOL_REVOKE) {
+      this.store.markDeleted(chatJid, target)
+    } else if (type === PROTOCOL_MESSAGE_EDIT) {
+      const ex = extractContent(proto.editedMessage)
+      this.store.markEdited(chatJid, target, ex?.text ?? null, toNum(proto.timestampMs) ? Math.floor((toNum(proto.timestampMs) as number) / 1000) : ts)
+    }
+  }
+
+  /** messages.update: edits and revokes arrive here as partial updates. */
+  onMessageUpdates(updates: { key: WAKeyLike; update: Partial<WAMessageLike> & Record<string, any> }[]): void {
+    this.store.transaction(() => {
+      for (const { key, update } of updates) {
+        const chatJid = normalizeJid(key?.remoteJid)
+        const id = key?.id
+        if (!chatJid || !id) continue
+        if (update.messageStubType === STUB_REVOKE || (update.message === null && 'message' in update)) {
+          this.store.markDeleted(chatJid, id)
+          continue
+        }
+        const edited = update.message?.editedMessage?.message ?? update.message?.protocolMessage?.editedMessage
+        if (edited) {
+          const ex = extractContent(edited)
+          this.store.markEdited(chatJid, id, ex?.text ?? null, toNum(update.messageTimestamp) ?? Math.floor(Date.now() / 1000))
+        }
+      }
+    })
+  }
+
+  onMessagesDelete(ev: { keys: WAKeyLike[] } | { jid: string; all: true }): void {
+    if ('all' in ev) {
+      const jid = normalizeJid(ev.jid)
+      if (jid) this.store.deleteChatMessages(jid)
+      return
+    }
+    for (const k of ev.keys) {
+      const jid = normalizeJid(k.remoteJid)
+      if (jid && k.id) this.store.markDeleted(jid, k.id)
+    }
+  }
+
+  /** Subscribes to a Baileys event emitter. */
+  bind(ev: { on(event: string, fn: (arg: any) => void): void }): void {
+    const safe = (name: string, fn: (arg: any) => void) => (arg: any) => {
+      try {
+        fn(arg)
+      } catch (err) {
+        this.log?.error({ err, event: name }, 'ingest failed')
+      }
+    }
+    ev.on('messaging-history.set', safe('history', (a) => this.onHistorySet(a)))
+    ev.on('messages.upsert', safe('upsert', (a) => this.onMessages(a.messages ?? [])))
+    ev.on('messages.update', safe('update', (a) => this.onMessageUpdates(a)))
+    ev.on('messages.delete', safe('delete', (a) => this.onMessagesDelete(a)))
+    ev.on('chats.upsert', safe('chats.upsert', (a) => this.onChats(a)))
+    ev.on('chats.update', safe('chats.update', (a) => this.onChats(a)))
+    ev.on('chats.delete', safe('chats.delete', (a) => this.onChatsDelete(a)))
+    ev.on('contacts.upsert', safe('contacts.upsert', (a) => this.onContacts(a)))
+    ev.on('contacts.update', safe('contacts.update', (a) => this.onContacts(a)))
+    ev.on('lid-mapping.update', safe('lid', (a) => this.onLidMapping(Array.isArray(a) ? a : [a])))
+    ev.on('groups.upsert', safe('groups.upsert', (a) => this.onGroups(a)))
+    ev.on('groups.update', safe('groups.update', (a) => this.onGroups(a)))
+  }
+
+  onGroups(groups: { id?: string | null; subject?: string | null; owner?: string | null; desc?: string | null; size?: number | null; participants?: { id: string; admin?: string | null }[] }[]): void {
+    const now = Math.floor(Date.now() / 1000)
+    this.store.transaction(() => {
+      for (const g of groups) {
+        const jid = normalizeJid(g.id)
+        if (!jid) continue
+        this.store.upsertGroup({
+          jid,
+          subject: g.subject ?? null,
+          owner: normalizeJid(g.owner),
+          description: g.desc ?? null,
+          size: g.size ?? g.participants?.length ?? null,
+          participants: g.participants?.map((p) => ({ jid: normalizeJid(p.id), admin: p.admin ?? null })) ?? null,
+          updatedTs: now,
+        })
+      }
+    })
+  }
+}

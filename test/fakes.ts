@@ -1,0 +1,104 @@
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { Writable } from 'node:stream'
+import { Store } from '../src/db.js'
+import { createLogger } from '../src/log.js'
+import type { AuthStateLike, SocketLike } from '../src/wa/connection.js'
+
+// Synthetic identities only. None of these numbers belong to real people.
+export const OWNER_PN = '5500000000001@s.whatsapp.net'
+export const OWNER_LID = '900000000000001@lid'
+export const ALICE_PN = '5500000000002@s.whatsapp.net'
+export const ALICE_LID = '900000000000002@lid'
+export const BOB_PN = '5500000000003@s.whatsapp.net'
+export const GROUP = '120363000000000001@g.us'
+export const STRANGER_PN = '5500000000099@s.whatsapp.net'
+
+export const MCP_TOKEN = 'test-mcp-token-0123456789abcdef0123456789abcdef'
+export const LINK_TOKEN = 'test-link-token-fedcba9876543210fedcba9876543210'
+
+export class FakeSocket implements SocketLike {
+  ev = new EventEmitter()
+  user: SocketLike['user'] = undefined
+  ended = false
+  loggedOut = false
+  sent: { jid: string; text: string }[] = []
+  pairingCalls: string[] = []
+  sendImpl: (jid: string, text: string) => Promise<{ key: { id: string } }> = async () => ({ key: { id: `SENT${this.sent.length}` } })
+
+  end(): void {
+    this.ended = true
+  }
+  async logout(): Promise<void> {
+    this.loggedOut = true
+  }
+  async requestPairingCode(phone: string): Promise<string> {
+    this.pairingCalls.push(phone)
+    return 'ABCD1234'
+  }
+  async sendMessage(jid: string, content: { text: string }) {
+    this.sent.push({ jid, text: content.text })
+    return this.sendImpl(jid, content.text)
+  }
+  async groupMetadata(jid: string) {
+    return { id: jid, subject: 'Grupo Teste', desc: 'descricao sintetica', participants: [{ id: OWNER_PN, admin: 'admin' }, { id: ALICE_PN }] }
+  }
+  async groupFetchAllParticipating() {
+    return { [GROUP]: { id: GROUP, subject: 'Grupo Teste', size: 2, participants: [{ id: OWNER_PN, admin: 'admin' }, { id: ALICE_PN }] } }
+  }
+  emit(event: string, arg: unknown) {
+    this.ev.emit(event, arg)
+  }
+  open(pn = OWNER_PN, lid = OWNER_LID) {
+    this.user = { id: pn.replace('@', ':7@'), lid, name: 'Dono' }
+    this.emit('connection.update', { connection: 'open' })
+  }
+  close(code: number) {
+    this.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: code } } } })
+  }
+}
+
+/** Fake auth loader: stores creds in <dir>/creds.json like useMultiFileAuthState does. */
+export function fakeAuth(registered: boolean) {
+  return async (dir: string): Promise<AuthStateLike> => {
+    const file = path.join(dir, 'creds.json')
+    let creds: any = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { registered }
+    return {
+      state: { creds, keys: {} },
+      saveCreds: async () => {
+        fs.writeFileSync(file, JSON.stringify(creds), { mode: 0o600 })
+      },
+    }
+  }
+}
+
+export function tmpDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'wamcp-'))
+}
+
+export function memStore(): Store {
+  return new Store(':memory:')
+}
+
+/** Logger that captures every line as a string. */
+export function captureLogger(level = 'trace') {
+  const lines: string[] = []
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      lines.push(chunk.toString())
+      cb()
+    },
+  })
+  return { log: createLogger(level, stream), lines }
+}
+
+export function msg(chat: string, id: string, text: string, ts: number, opts: { fromMe?: boolean; participant?: string; pushName?: string; remoteJidAlt?: string } = {}) {
+  return {
+    key: { remoteJid: chat, id, fromMe: !!opts.fromMe, participant: opts.participant, remoteJidAlt: opts.remoteJidAlt },
+    message: { conversation: text },
+    messageTimestamp: ts,
+    pushName: opts.pushName,
+  }
+}
