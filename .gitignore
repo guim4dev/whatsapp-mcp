@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+*.log
+# sessao e dados do WhatsApp: NUNCA no git
+auth/
+auth_info*/
+data/
+creds.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
