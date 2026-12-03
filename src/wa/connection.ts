@@ -94,6 +94,36 @@ export type ConnectionDeps = {
   now?: () => number
 }
 
+/**
+ * Wraps the auth state handed to the socket: Baileys writes and deletes key files through keys.set
+ * (socket.js:776 and the signal store) outside creds.update. Every key read/write/clear requires the lease
+ * AND the socket's generation; a socket of an older generation or of an instance that lost the lease cannot
+ * touch the session files.
+ */
+export function guardAuth(auth: AuthStateLike, allowed: () => boolean): AuthStateLike['state'] {
+  const keys = auth.state.keys ?? {}
+  const check = () => {
+    if (!allowed()) throw new NotOwnerError()
+  }
+  const guarded: Record<string, unknown> = {
+    get: async (type: string, ids: string[]) => {
+      check()
+      return keys.get(type, ids)
+    },
+    set: async (data: unknown) => {
+      check()
+      return keys.set(data)
+    },
+  }
+  if (typeof keys.clear === 'function') {
+    guarded.clear = async () => {
+      check()
+      return keys.clear()
+    }
+  }
+  return { creds: auth.state.creds, keys: guarded }
+}
+
 export const LINK_WINDOW_MS = 10 * 60_000
 export const PAIRING_COOLDOWN_MS = 60_000
 export const PAIRING_MAX_PER_WINDOW = 3
@@ -139,6 +169,12 @@ export class WhatsAppConnection {
   private buffer: { event: string; arg: unknown; fn: (a: unknown) => void }[] = []
   /** Creds of the current socket (in memory; Baileys mutates them). */
   private creds: AuthStateLike['state']['creds'] | null = null
+  /**
+   * Generation whose confirmation we accepted: loaded confirmed from disk, or seen confirmed BEFORE the window's
+   * absolute deadline. A confirmation that arrives after the deadline is never accepted, even if the timer
+   * callback has not run yet.
+   */
+  private confirmedGen = -1
   private readonly ingestor: Ingestor
 
   constructor(private readonly deps: ConnectionDeps) {
@@ -240,7 +276,7 @@ export class WhatsAppConnection {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
     const auth = await this.deps.loadAuth(this.deps.authDir)
     if (!current()) return null
-    const sock = await this.deps.createSocket(auth.state)
+    const sock = await this.deps.createSocket(guardAuth(auth, current))
     if (!current()) {
       try {
         sock.end(undefined)
@@ -258,14 +294,27 @@ export class WhatsAppConnection {
     const opened = await this.openSocket(gen)
     if (!opened) return
     const { sock, auth } = opened
-    if (sessionStatus(auth.state.creds) === 'confirmed') this.state = 'connecting'
+    if (sessionStatus(auth.state.creds) === 'confirmed') {
+      this.state = 'connecting'
+      this.confirmedGen = gen
+    }
     this.sock = sock
     this.creds = auth.state.creds
     const live = () => sock === this.sock && gen === this.generation
     sock.ev.on('creds.update', () => {
       // Never write creds of a dead, refused or foreign-owned socket, nor provisional creds outside a window.
       if (!live() || this.refused || !this.deps.ownsVolume()) return
-      if (sessionStatus(auth.state.creds) !== 'confirmed' && !this.linkWindowOpen) return
+      const status = sessionStatus(auth.state.creds)
+      if (status === 'confirmed' && this.confirmedGen !== gen) {
+        // The transition to confirmed must happen before the absolute deadline (clock check, not the timer).
+        if (!this.linkWindowOpen) {
+          this.deps.log.warn({ action: 'expired' }, 'pairing_unconfirmed')
+          this.expirePending()
+          return
+        }
+        this.confirmedGen = gen
+      }
+      if (status !== 'confirmed' && !this.linkWindowOpen) return
       auth.saveCreds().catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
     })
     sock.ev.on('connection.update', (u: any) => {
@@ -316,14 +365,25 @@ export class WhatsAppConnection {
     this.pairingRequests = []
     this.qr = null
     this.deps.log.info({ action: reason }, 'link_window_closed')
-    // Expiry without a confirmed pairing invalidates every pending link: socket, generation and provisional creds.
-    const confirmed = this.hasSession() || sessionStatus(this.creds) === 'confirmed'
-    if (reason === 'expired' && this.state !== 'open' && !confirmed) {
-      this.generation++ // invalidates the window socket and anything in flight on it
-      this.dropSocket()
-      this.discardProvisional()
-      if (this.state !== 'logged_out') this.state = 'awaiting_link'
+    // Expiry without a confirmation accepted in time invalidates every pending link.
+    const confirmed = this.hasSession() || this.confirmedGen === this.generation
+    if (reason === 'expired' && this.state !== 'open' && !confirmed) this.expirePending()
+  }
+
+  /** Ends a pending link: new generation (old callbacks and key writes die), no socket, provisional creds wiped. */
+  private expirePending(): void {
+    if (this.linkWindowUntil !== null) {
+      this.clearTimer(this.windowTimer)
+      this.windowTimer = null
+      this.windowGeneration++
+      this.linkWindowUntil = null
+      this.pairingRequests = []
+      this.qr = null
     }
+    this.generation++
+    this.dropSocket()
+    this.discardProvisional()
+    if (this.state !== 'logged_out') this.state = 'awaiting_link'
   }
 
   private dropSocket(): void {
@@ -397,7 +457,7 @@ export class WhatsAppConnection {
 
   private onOpen(sock: SocketLike, gen: number): void {
     // An open without a confirmed pairing (no creds.account) is not a link: refuse before pinning anything.
-    if (sessionStatus(this.creds) !== 'confirmed') {
+    if (this.confirmedGen !== gen || sessionStatus(this.creds) !== 'confirmed') {
       this.refuse(sock, 'pairing_unconfirmed')
       return
     }

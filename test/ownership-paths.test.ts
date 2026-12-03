@@ -83,6 +83,17 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
     expect(b.match(/if \(!current\(\)\)/g)).toHaveLength(2)
   })
 
+  it('the socket gets the auth state ONLY through guardAuth (key reads/writes need the lease and the generation)', () => {
+    const b = body('wa/connection.ts', 'openSocket')
+    expect(b).toContain('this.deps.createSocket(guardAuth(auth, current))')
+    expect(b).not.toMatch(/createSocket\(auth\.state\)/)
+    const src = fs.readFileSync(path.join(SRC, 'wa/connection.ts'), 'utf8')
+    const g = src.slice(src.indexOf('export function guardAuth'), src.indexOf('export const LINK_WINDOW_MS'))
+    for (const op of ['get', 'set', 'clear']) expect(g, op).toMatch(new RegExp(`${op}[^\\n]*=> \\{\\s*check\\(\\)`))
+    // index.ts wraps the guarded keys in Baileys' cache; it never passes the raw adapter
+    expect(fs.readFileSync(path.join(SRC, 'index.ts'), 'utf8')).toContain('makeCacheableSignalKeyStore(auth.keys, waLog)')
+  })
+
   it('entry points refuse without the lease before any state change', () => {
     for (const m of ['start', 'openLinkWindow', 'requestPairingCode', 'wipeAuth']) {
       const b = body('wa/connection.ts', m)

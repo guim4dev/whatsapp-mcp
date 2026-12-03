@@ -28,6 +28,8 @@ export class FakeSocket implements SocketLike {
   pairingCalls: string[] = []
   /** The auth creds this socket was created with (set by the test factory), mutated like Baileys does. */
   creds: Record<string, any> | null = null
+  /** The key store this socket was created with (set by the test factory). */
+  keys: { get(type: string, ids: string[]): Promise<any>; set(data: any): Promise<void> } | null = null
   sendImpl: (jid: string, text: string) => Promise<{ key: { id: string } }> = async () => ({ key: { id: `SENT${this.sent.length}` } })
 
   end(): void {
@@ -81,8 +83,22 @@ export function fakeAuth(registered: boolean) {
   return async (dir: string): Promise<AuthStateLike> => {
     const file = path.join(dir, 'creds.json')
     const creds: any = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { registered }
+    // Like Baileys useMultiFileAuthState: one file per key; set(null) removes the file.
+    const keyFile = (type: string, id: string) => path.join(dir, `${type}-${id}.json`)
+    const keys = {
+      get: async (type: string, ids: string[]) =>
+        Object.fromEntries(ids.map((id) => [id, fs.existsSync(keyFile(type, id)) ? JSON.parse(fs.readFileSync(keyFile(type, id), 'utf8')) : undefined])),
+      set: async (data: Record<string, Record<string, unknown>>) => {
+        for (const [type, entries] of Object.entries(data)) {
+          for (const [id, value] of Object.entries(entries)) {
+            if (value === null || value === undefined) fs.rmSync(keyFile(type, id), { force: true })
+            else fs.writeFileSync(keyFile(type, id), JSON.stringify(value), { mode: 0o600 })
+          }
+        }
+      },
+    }
     return {
-      state: { creds, keys: {} },
+      state: { creds, keys },
       saveCreds: async () => {
         fs.writeFileSync(file, JSON.stringify(creds), { mode: 0o600 })
       },

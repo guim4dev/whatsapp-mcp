@@ -62,7 +62,22 @@ async function spawnServer(dir: string, preloads: string[] = [], env: Record<str
   })
   c.stdout!.on('data', (x) => (text += x))
   c.stderr!.on('data', (x) => (text += x))
-  for (let i = 0; i < 200 && !text.includes(waitFor); i++) await new Promise((r) => setTimeout(r, 50))
+  // Ready = HTTP listening AND the lease state we expect; a child that dies first is an explicit failure.
+  for (let i = 0; i < 300 && !(text.includes('"listening"') && text.includes(waitFor)); i++) {
+    if (c.exitCode !== null || c.signalCode !== null) throw new Error(`server exited early (code ${c.exitCode})`)
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  if (!(text.includes('"listening"') && text.includes(waitFor))) throw new Error(`server not ready: ${waitFor}`)
+  for (let i = 0; i < 100; i++) {
+    const ok = await new Promise<boolean>((resolve) => {
+      http.get({ host: '127.0.0.1', port: p, path: '/healthz' }, (res) => {
+        res.resume()
+        resolve(res.statusCode === 200)
+      }).on('error', () => resolve(false))
+    })
+    if (ok) break
+    await new Promise((r) => setTimeout(r, 50))
+  }
   const proc: Proc = {
     child: c,
     port: p,

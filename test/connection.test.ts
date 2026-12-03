@@ -2,11 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
+import { Store } from '../src/db.js'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean; creds?: object; owner?: boolean } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string } = {}) {
   const dir = tmpDir()
-  const authDir = path.join(dir, 'auth')
+  const authDir = opts.authDir ?? path.join(dir, 'auth')
   const store = memStore()
   const sockets: FakeSocket[] = []
   const timers: { fn: () => void; ms: number }[] = []
@@ -22,11 +23,12 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean } =
     authDir,
     store,
     log,
-    ownsVolume: () => owner.value,
+    ownsVolume: opts.owns ?? (() => owner.value),
     loadAuth: fakeAuth(false),
     createSocket: (auth) => {
       const s = new FakeSocket()
       s.creds = auth.creds
+      s.keys = auth.keys
       sockets.push(s)
       return s
     },
@@ -419,5 +421,80 @@ describe('volume ownership (r3856 ALTA 2): no lease, no socket', () => {
     const t = setup({ creds: PROVISIONAL_CREDS, owner: false })
     await t.conn.start()
     expect(t.credsOnDisk()).not.toBeNull()
+  })
+})
+
+describe('r3862: deadline on the confirmation itself, and key files under the lease', () => {
+  it('[aguardando codigo x confirmacao apos o prazo, antes do timer] confirmation is refused, nothing persisted or pinned', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    t.tick(LINK_WINDOW_MS + 1) // past the absolute deadline; the timer callback has NOT run
+    s.pairSuccess()
+    await flush()
+    expect(s.ended).toBe(true)
+    expect(t.credsOnDisk()).toBeNull()
+    for (const x of [...t.timers]) x.fn()
+    s.open()
+    expect(t.conn.state).not.toBe('open')
+    expect(t.store.getMeta('account_pn')).toBeNull()
+    expect(t.lines.some((l) => l.includes('"pairing_unconfirmed"'))).toBe(true)
+  })
+
+  it('[confirmado dentro do prazo x open depois do prazo] a confirmation received in time is kept', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    t.tick(LINK_WINDOW_MS - 1000)
+    s.pairSuccess()
+    await flush()
+    t.tick(2000)
+    t.windowTimer().fn()
+    expect(s.ended).toBe(false)
+    s.open()
+    expect(t.conn.state).toBe('open')
+    expect(t.store.getMeta('account_pn')).toBe(OWNER_PN)
+  })
+
+  it('key adapter: after another instance takes the stale lease, the old instance cannot write or remove key files', async () => {
+    const dir = tmpDir()
+    const db = path.join(dir, 'shared.db')
+    const a = new Store(db)
+    const b = new Store(db)
+    let clock = 1_700_000_000_000
+    expect(a.acquireLease('A', clock, 30_000)).toBe(true)
+    const t = setup({ registered: true, owns: () => a.holdsLease('A', clock, 30_000), authDir: path.join(dir, 'auth') })
+    await t.conn.start()
+    const s = t.last()
+    s.open()
+    await s.keys!.set({ session: { x: { v: 1 } } })
+    expect(fs.existsSync(path.join(dir, 'auth', 'session-x.json'))).toBe(true)
+    clock += 31_000
+    expect(b.acquireLease('B', clock, 30_000)).toBe(true) // B takes over the stale lease
+    await expect(s.keys!.set({ session: { y: { v: 2 } } })).rejects.toBeInstanceOf(NotOwnerError)
+    await expect(s.keys!.set({ session: { x: null } })).rejects.toBeInstanceOf(NotOwnerError)
+    await expect(s.keys!.get('session', ['x'])).rejects.toBeInstanceOf(NotOwnerError)
+    expect(fs.existsSync(path.join(dir, 'auth', 'session-y.json'))).toBe(false)
+    expect(fs.existsSync(path.join(dir, 'auth', 'session-x.json'))).toBe(true)
+    a.close()
+    b.close()
+  })
+
+  it('key adapter: a socket of an older generation cannot touch key files', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    const old = t.last()
+    old.open()
+    old.close(Disconnect.connectionLost)
+    t.timers.at(-1)!.fn()
+    await flush()
+    expect(t.sockets).toHaveLength(2)
+    await expect(old.keys!.set({ session: { z: { v: 3 } } })).rejects.toBeInstanceOf(NotOwnerError)
+    expect(fs.existsSync(path.join(t.authDir, 'session-z.json'))).toBe(false)
+    await t.last().keys!.set({ session: { z: { v: 3 } } })
+    expect(fs.existsSync(path.join(t.authDir, 'session-z.json'))).toBe(true)
   })
 })
