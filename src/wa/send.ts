@@ -2,7 +2,7 @@ import type { Store } from '../db.js'
 
 export class SendBlocked extends Error {
   constructor(
-    readonly reason: 'disabled' | 'not_allowlisted' | 'rate_minute' | 'rate_hour' | 'rate_day' | 'invalid' | 'busy',
+    readonly reason: 'disabled' | 'not_allowlisted' | 'rate_minute' | 'rate_hour' | 'rate_day' | 'invalid' | 'busy' | 'stale' | 'lease',
     message: string,
   ) {
     super(message)
@@ -42,6 +42,14 @@ export type SendGuardOptions = {
   perHour: number
   perDay: number
   now?: () => number
+  /** True while this process holds the single-owner lease of the data volume. */
+  isOwner?: () => boolean
+}
+
+/** What the guard needs from the connection to bind a send to the verified link. */
+export type LinkBinding<B> = {
+  binding: () => B | null
+  stillBound: (b: B) => boolean
 }
 
 /**
@@ -95,31 +103,35 @@ export class SendGuard {
     if (!(this.allow.has(jid) || (isSelf && this.allowSelf))) {
       throw new SendBlocked('not_allowlisted', 'target is not on SEND_ALLOWLIST')
     }
-    const now = this.now()
-    if (this.store.sendsSince(now - 60) >= this.opts.perMinute) {
-      throw new SendBlocked('rate_minute', `rate limit: at most ${this.opts.perMinute} messages per minute`)
-    }
-    if (this.store.sendsSince(now - 3600) >= this.opts.perHour) {
-      throw new SendBlocked('rate_hour', `rate limit: at most ${this.opts.perHour} messages per hour`)
-    }
-    if (this.store.sendsSince(now - 86_400) >= this.opts.perDay) {
-      throw new SendBlocked('rate_day', `rate limit: at most ${this.opts.perDay} messages per day`)
-    }
     return jid
   }
 
   /**
-   * Runs one send under the policy: check + consume (one synchronous step, so concurrent calls
-   * cannot both pass), wait the human delay, re-check that sending is still allowed, then send.
+   * Runs one send under the policy:
+   * 1. policy check (pure);
+   * 2. the link must be verified for the pinned account; this process must own the data volume;
+   * 3. quota admission in one database write transaction (cannot be double-spent by another
+   *    connection or process); a lost reply still counts and is never retried;
+   * 4. human delay; then the SAME verified link (generation + account) and ALLOW_SEND are re-checked;
+   * 5. send. One send at a time per process.
    */
-  async run<T>(target: string, text: string, delayMs: number, sleep: (ms: number) => Promise<void>, doSend: (jid: string) => Promise<T>): Promise<{ jid: string; result: T }> {
+  async run<B, T>(target: string, text: string, link: LinkBinding<B>, delayMs: number, sleep: (ms: number) => Promise<void>, doSend: (jid: string) => Promise<T>): Promise<{ jid: string; result: T }> {
     if (this.busy) throw new SendBlocked('busy', 'another message is being sent; try again in a few seconds')
     const jid = this.check(target, text)
-    this.store.recordSend(jid, this.now())
+    if (this.opts.isOwner && !this.opts.isOwner()) throw new SendBlocked('lease', 'this instance does not own the data volume; try again shortly')
+    const bound = link.binding()
+    if (!bound) throw new SendBlocked('stale', 'WhatsApp is not connected with the verified account')
     this.busy = true
     try {
+      const refused = this.store.admitSend(jid, this.now(), { perMinute: this.opts.perMinute, perHour: this.opts.perHour, perDay: this.opts.perDay })
+      if (refused) {
+        const limit = refused === 'rate_minute' ? `${this.opts.perMinute} per minute` : refused === 'rate_hour' ? `${this.opts.perHour} per hour` : `${this.opts.perDay} per day`
+        throw new SendBlocked(refused, `rate limit: at most ${limit}`)
+      }
       await sleep(delayMs)
       if (!this.opts.allowSend) throw new SendBlocked('disabled', 'sending was disabled')
+      if (!link.stillBound(bound)) throw new SendBlocked('stale', 'the WhatsApp link changed while waiting; message not sent')
+      if (this.opts.isOwner && !this.opts.isOwner()) throw new SendBlocked('lease', 'this instance lost ownership of the data volume; message not sent')
       return { jid, result: await doSend(jid) }
     } finally {
       this.busy = false

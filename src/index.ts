@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import makeWASocket, { Browsers, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
 import { Store } from './db.js'
@@ -10,18 +11,25 @@ import { SendGuard } from './wa/send.js'
 // Session files and the database must never be readable by other users.
 process.umask(0o077)
 
+const LEASE_STALE_MS = 30_000
+const LEASE_BEAT_MS = 10_000
+
 const config = loadConfig()
 const log = createLogger(config.logLevel)
 // Baileys logs carry protocol nodes and message payloads: only a fixed line per warn/error reaches our log.
 const waLog = baileysLogger(log)
+const instanceId = randomUUID()
 
 const store = new Store(config.dbPath)
+let ownsVolume = false
+
 const guard = new SendGuard(store, {
   allowSend: config.allowSend,
   allowlist: config.sendAllowlist,
   perMinute: config.sendRatePerMinute,
   perHour: config.sendRatePerHour,
   perDay: config.sendRatePerDay,
+  isOwner: () => ownsVolume && store.holdsLease(instanceId, Date.now(), LEASE_STALE_MS),
 })
 
 const conn = new WhatsAppConnection({
@@ -46,7 +54,7 @@ const httpServer = createHttpServer({
   token: config.token,
   linkToken: config.linkToken,
   publicHost: config.publicHost,
-  trustProxy: config.trustProxy,
+  proxySecret: config.proxySecret,
   log,
   link: conn,
   createMcp: () => createMcpServer({ store, conn, guard, timeZone: config.timeZone }),
@@ -58,14 +66,38 @@ function prune() {
   if (removed) log.info({ removed }, 'retention_prune')
 }
 prune()
-const pruneTimer = setInterval(prune, 24 * 3600 * 1000)
-pruneTimer.unref()
+setInterval(prune, 24 * 3600 * 1000).unref()
 
 httpServer.listen(config.port, '0.0.0.0', () => {
   log.info({ port: config.port, sendEnabled: config.allowSend }, 'listening')
 })
 
-conn.start().catch((err) => log.error({ err }, 'whatsapp_start_failed'))
+/**
+ * Single owner of the data volume: only the instance holding the lease runs the WhatsApp socket and sends.
+ * During a deploy hand-over the new instance waits until the old one releases (or its lease goes stale).
+ */
+function acquireAndStart() {
+  if (store.acquireLease(instanceId, Date.now(), LEASE_STALE_MS)) {
+    ownsVolume = true
+    log.info({}, 'lease_acquired')
+    conn.start().catch((err) => log.error({ err }, 'whatsapp_start_failed'))
+    const beat = setInterval(() => {
+      if (!store.renewLease(instanceId, Date.now())) {
+        ownsVolume = false
+        clearInterval(beat)
+        log.error({}, 'lease_lost')
+        conn.stop()
+        process.exit(1) // CapRover restarts us; the next boot waits for the lease again
+      }
+    }, LEASE_BEAT_MS)
+    beat.unref()
+    return
+  }
+  log.info({}, 'lease_waiting')
+  setTimeout(acquireAndStart, 5_000).unref()
+}
+acquireAndStart()
+
 process.on('uncaughtException', (err) => {
   log.fatal({ err }, 'uncaught_exception')
   process.exit(1)
@@ -76,6 +108,8 @@ function shutdown(signal: string) {
   log.info({ signal }, 'shutting_down')
   conn.stop()
   httpServer.close()
+  if (ownsVolume) store.releaseLease(instanceId)
+  ownsVolume = false
   setTimeout(() => {
     store.close()
     process.exit(0)

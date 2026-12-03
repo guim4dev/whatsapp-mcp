@@ -210,7 +210,7 @@ export class Ingestor {
     if (ev.messages?.length) this.onMessages(ev.messages)
     this.log?.info(
       { chats: ev.chats?.length ?? 0, contacts: ev.contacts?.length ?? 0, messages: ev.messages?.length ?? 0 },
-      'history chunk stored',
+      'history_chunk_stored',
     )
   }
 
@@ -308,7 +308,7 @@ export class Ingestor {
       try {
         fn(arg)
       } catch (err) {
-        this.log?.error({ err, event: name }, 'ingest failed')
+        this.log?.error({ err, event: name }, 'ingest_failed')
       }
     }
     ev.on('messaging-history.set', safe('history', (a) => this.onHistorySet(a)))

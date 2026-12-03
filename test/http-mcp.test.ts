@@ -17,7 +17,9 @@ afterEach(() => {
   while (servers.length) servers.pop()!.close()
 })
 
-async function boot(opts: { allowSend?: boolean; publicHost?: string | null; limiter?: FailureLimiter } = {}) {
+export const PROXY_SECRET = 'test-proxy-secret-aaaabbbbccccddddeeeeffff00001111'
+
+async function boot(opts: { allowSend?: boolean; publicHost?: string | null; limiter?: FailureLimiter; proxy?: boolean } = {}) {
   const store = memStore()
   const { log, lines } = captureLogger()
   const sockets: FakeSocket[] = []
@@ -38,7 +40,7 @@ async function boot(opts: { allowSend?: boolean; publicHost?: string | null; lim
     token: MCP_TOKEN,
     linkToken: LINK_TOKEN,
     publicHost: opts.publicHost ?? null,
-    trustProxy: true,
+    proxySecret: opts.proxy ? PROXY_SECRET : null,
     log,
     link: conn,
     limiter: opts.limiter,
@@ -101,17 +103,35 @@ describe('HTTP surface', () => {
   })
 
   it('limiter: 429 after repeated failures, keyed on the last X-Forwarded-For hop (forged first hops do not help)', async () => {
-    const { base } = await boot({ limiter: new FailureLimiter(3, 60_000) })
-    const hit = (xff: string, auth = 'Bearer nope') => fetch(`${base}/mcp`, { method: 'POST', headers: { ...H, authorization: auth, 'x-forwarded-for': xff }, body: '{}' })
+    const { base } = await boot({ limiter: new FailureLimiter(3, 60_000), proxy: true })
+    const hit = (xff: string, auth = 'Bearer nope') =>
+      fetch(`${base}/mcp`, { method: 'POST', headers: { ...H, authorization: auth, 'x-forwarded-for': xff, 'x-forwarded-proto': 'https', 'x-wa-proxy-auth': PROXY_SECRET }, body: '{}' })
     for (let i = 0; i < 3; i++) expect((await hit(`10.0.0.${i}, 203.0.113.7`)).status).toBe(401)
     expect((await hit('1.1.1.1, 203.0.113.7')).status).toBe(429)
     expect((await hit('203.0.113.7', `Bearer ${MCP_TOKEN}`)).status).toBe(429) // locked out even with the right token
     expect((await hit('203.0.113.8')).status).toBe(401) // other client unaffected
   })
 
-  it('refuses plain HTTP behind the proxy, foreign Origin and wrong Host', async () => {
-    const { base } = await boot({ publicHost: 'wa.example.test' })
+  it('proxy mode: direct access without the proxy secret is refused before auth, even with the right token', async () => {
+    const { base } = await boot({ proxy: true, limiter: new FailureLimiter(2, 60_000) })
     const auth = { authorization: `Bearer ${MCP_TOKEN}` }
+    const post = (h: Record<string, string>) => fetch(`${base}/mcp`, { method: 'POST', headers: { ...H, ...auth, ...h }, body: JSON.stringify(INIT) })
+    expect((await post({ 'x-forwarded-proto': 'https' })).status).toBe(403) // no proxy header (overlay peer)
+    expect((await post({ 'x-forwarded-proto': 'https', 'x-wa-proxy-auth': 'wrong-secret-wrong-secret-wrong-secret' })).status).toBe(403)
+    expect((await post({ 'x-wa-proxy-auth': PROXY_SECRET })).status).toBe(403) // no X-Forwarded-Proto
+    expect((await post({ 'x-wa-proxy-auth': PROXY_SECRET, 'x-forwarded-proto': 'http' })).status).toBe(403)
+    // A direct peer cannot spoof X-Forwarded-For to dodge the limiter: without the secret it never reaches auth.
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${base}/link`, { headers: { authorization: basic(LINK_TOKEN), 'x-forwarded-for': `10.9.9.${i}`, 'x-forwarded-proto': 'https' } })
+      expect(r.status).toBe(403)
+    }
+    expect((await post({ 'x-wa-proxy-auth': PROXY_SECRET, 'x-forwarded-proto': 'https' })).status).toBe(200)
+    expect((await fetch(`${base}/healthz`)).status).toBe(200) // health stays public
+  })
+
+  it('refuses wrong Host and any Origin other than https://PUBLIC_HOST (scheme included)', async () => {
+    const { base } = await boot({ publicHost: 'wa.example.test', proxy: true })
+    const auth = { authorization: `Bearer ${MCP_TOKEN}`, 'x-wa-proxy-auth': PROXY_SECRET, 'x-forwarded-proto': 'https' }
     // fetch cannot override Host, so use node:http directly.
     const post = (h: Record<string, string>) =>
       new Promise<number>((resolve, reject) => {
@@ -123,10 +143,12 @@ describe('HTTP surface', () => {
         req.on('error', reject)
         req.end(JSON.stringify(INIT))
       })
-    expect(await post({ 'x-forwarded-proto': 'http', host: 'wa.example.test' })).toBe(403)
     expect(await post({ origin: 'https://evil.example', host: 'wa.example.test' })).toBe(403)
+    expect(await post({ origin: 'http://wa.example.test', host: 'wa.example.test' })).toBe(403)
+    expect(await post({ origin: 'https://wa.example.test:8443', host: 'wa.example.test' })).toBe(403)
     expect(await post({})).toBe(403) // Host is 127.0.0.1:port, not PUBLIC_HOST
-    expect(await post({ host: 'wa.example.test', 'x-forwarded-proto': 'https' })).toBe(200)
+    expect(await post({ host: 'wa.example.test' })).toBe(200)
+    expect(await post({ host: 'wa.example.test', origin: 'https://wa.example.test' })).toBe(200)
   })
 
   it('stateless MCP: initialize works, no session id, notifications get 202, GET/DELETE 405', async () => {
@@ -249,13 +271,14 @@ describe('/link', () => {
     const b = await boot()
     const auth = { authorization: basic(LINK_TOKEN), 'content-type': 'application/x-www-form-urlencoded' }
     const csrf = csrfToken(LINK_TOKEN)
-    expect((await fetch(`${b.base}/link/open`, { method: 'POST', headers: auth, body: 'csrf=wrong' })).status).toBe(403)
+    expect((await fetch(`${b.base}/link/open`, { method: 'POST', headers: { ...auth, origin: b.base }, body: 'csrf=wrong' })).status).toBe(403)
     expect((await fetch(`${b.base}/link/open`, { method: 'POST', headers: { ...auth, origin: 'https://evil.example' }, body: `csrf=${csrf}` })).status).toBe(403)
-    expect((await fetch(`${b.base}/link/open`, { method: 'POST', headers: auth, body: `csrf=${csrf}` })).status).toBe(200)
+    expect((await fetch(`${b.base}/link/open`, { method: 'POST', headers: auth, body: `csrf=${csrf}` })).status).toBe(403) // Origin required on form posts
+    expect((await fetch(`${b.base}/link/open`, { method: 'POST', headers: { ...auth, origin: b.base }, body: `csrf=${csrf}` })).status).toBe(200)
     b.sockets[0]!.emit('connection.update', { qr: 'QR-SINTETICO' })
     const page = await (await fetch(`${b.base}/link`, { headers: { authorization: basic(LINK_TOKEN) } })).text()
     expect(page).toContain('<svg')
-    const pair = await fetch(`${b.base}/link/pair`, { method: 'POST', headers: auth, body: `csrf=${csrf}&phone=5500000000001` })
+    const pair = await fetch(`${b.base}/link/pair`, { method: 'POST', headers: { ...auth, origin: b.base }, body: `csrf=${csrf}&phone=5500000000001` })
     expect(await pair.text()).toContain('ABCD1234')
     b.sockets[0]!.open()
     const after = await (await fetch(`${b.base}/link`, { headers: { authorization: basic(LINK_TOKEN) } })).text()
@@ -269,7 +292,7 @@ describe('log redaction over a full flow', () => {
   it('no token, QR, pairing code, number fragment or message body reaches the log', async () => {
     const b = await boot({ allowSend: true })
     const csrf = csrfToken(LINK_TOKEN)
-    const form = { authorization: basic(LINK_TOKEN), 'content-type': 'application/x-www-form-urlencoded' }
+    const form = { authorization: basic(LINK_TOKEN), 'content-type': 'application/x-www-form-urlencoded', origin: b.base }
     await fetch(`${b.base}/mcp`, { method: 'POST', headers: { ...H, authorization: `Bearer ${LINK_TOKEN}` }, body: '{}' })
     await fetch(`${b.base}/link?token=${MCP_TOKEN}`, { headers: { authorization: basic(MCP_TOKEN) } })
     await fetch(`${b.base}/link/open`, { method: 'POST', headers: form, body: `csrf=${csrf}` })

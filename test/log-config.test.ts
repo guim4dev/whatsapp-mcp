@@ -7,8 +7,10 @@ import { LINK_TOKEN, MCP_TOKEN, OWNER_PN, captureLogger } from './fakes.js'
 
 describe('log contract', () => {
   it('keeps only allowlisted fields with safe values', () => {
-    const out = strictFields({ evt: 'x', state: 'open', jid: OWNER_PN, text: 'corpo', headers: { authorization: 'Bearer abc' }, code: 401, route: '5500000000001', err: new TypeError('5500000000001 failed') })
-    expect(out).toEqual({ evt: 'x', state: 'open', code: 401, route: '[x]', errType: 'TypeError' })
+    const out = strictFields({ evt: 'unauthorized', state: 'open', jid: OWNER_PN, text: 'corpo', headers: { authorization: 'Bearer abc' }, code: 401, route: '5500000000001', err: new TypeError('5500000000001 failed') })
+    expect(out).toEqual({ evt: 'unauthorized', state: 'open', code: 401, route: 'other', errType: 'TypeError' })
+    // short "token-like" strings are not enough: values must be in the field's closed set
+    expect(strictFields({ evt: 'SENT1', state: 'abc', action: 'x', errType: 'Sentinela', code: '401' })).toEqual({ evt: 'other', state: 'other', action: 'other', errType: 'other', code: null })
   })
 
   it('free-text messages and interpolation never reach the output', () => {
@@ -29,20 +31,31 @@ describe('log contract', () => {
     bl.info({ node: { attrs: { from: OWNER_PN } } }, 'node')
     bl.warn({ key: { remoteJid: OWNER_PN }, text: 'WARN-SENTINELA' }, 'failed to decrypt')
     bl.child({ class: 'x' }).error({ err: new RangeError('ERR-SENTINELA') }, 'boom')
-    expect(lines).toHaveLength(2)
+    const custom = new Error('x')
+    custom.name = 'NOMESENT'
+    class SentinelError extends Error {}
+    bl.error(custom)
+    bl.error({ err: new SentinelError('y') })
+    expect(lines).toHaveLength(4)
     const all = lines.join('\n')
-    for (const s of ['DEBUG-SENTINELA', 'WARN-SENTINELA', 'ERR-SENTINELA', '5500000000001', 'decrypt']) expect(all).not.toContain(s)
-    expect(JSON.parse(lines[1]!)).toMatchObject({ mod: 'baileys', level: 50, errType: 'RangeError' })
+    for (const s of ['DEBUG-SENTINELA', 'WARN-SENTINELA', 'ERR-SENTINELA', '5500000000001', 'decrypt', 'NOMESENT', 'SentinelError']) expect(all).not.toContain(s)
+    expect(JSON.parse(lines[1]!)).toMatchObject({ mod: 'baileys', level: 50, errType: 'RangeError', evt: 'baileys_log' })
+    expect(JSON.parse(lines[3]!)).toMatchObject({ errType: 'other' })
   })
 })
 
 describe('config', () => {
-  const base = { MCP_TOKEN, LINK_TOKEN }
+  const base = { MCP_TOKEN, LINK_TOKEN, TRUST_PROXY: 'false' }
   it('refuses to start without strong, distinct tokens', () => {
     expect(() => loadConfig({})).toThrow(/MCP_TOKEN/)
     expect(() => loadConfig({ MCP_TOKEN: 'short', LINK_TOKEN })).toThrow(/MCP_TOKEN/)
     expect(() => loadConfig({ MCP_TOKEN })).toThrow(/LINK_TOKEN/)
     expect(() => loadConfig({ MCP_TOKEN, LINK_TOKEN: MCP_TOKEN })).toThrow(/differ/)
+    // proxy mode (the default) needs the proxy secret and the public host
+    expect(() => loadConfig({ MCP_TOKEN, LINK_TOKEN })).toThrow(/PROXY_SECRET/)
+    expect(() => loadConfig({ MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: MCP_TOKEN, PUBLIC_HOST: 'h' })).toThrow(/differ/)
+    expect(() => loadConfig({ MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: 'p'.repeat(40) })).toThrow(/PUBLIC_HOST/)
+    expect(loadConfig({ MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: 'p'.repeat(40), PUBLIC_HOST: 'wa.example.test' }).proxySecret).toHaveLength(40)
   })
   it('sending is off by default; allowlist defaults to self; error messages never echo the token', () => {
     const c = loadConfig(base)

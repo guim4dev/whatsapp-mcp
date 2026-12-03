@@ -32,6 +32,9 @@ ENV_CAPROVER = Path.home() / ".config" / "caprover-personal" / "personal.env"
 DIR_TOKENS = Path.home() / ".config" / "whatsapp-mcp"
 TOKEN_MCP = DIR_TOKENS / "mcp-token"
 TOKEN_LINK = DIR_TOKENS / "link-token"
+TOKEN_PROXY = DIR_TOKENS / "proxy-secret"
+NGINX_TEMPLATE = RAIZ / "deploy" / "nginx-app.conf.ejs"
+CANARIO = "CANARIODEPLOY4242"
 ARQUIVOS_BUILD = ["Dockerfile", "captain-definition", ".dockerignore", "package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json"]
 DIRS_BUILD = ["src"]
 FERRAMENTAS = 8
@@ -55,7 +58,7 @@ def ler_arquivo_secreto(caminho):
 def gerar_tokens():
     DIR_TOKENS.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(DIR_TOKENS, 0o700)
-    for caminho in (TOKEN_MCP, TOKEN_LINK):
+    for caminho in (TOKEN_MCP, TOKEN_LINK, TOKEN_PROXY):
         if caminho.exists():
             print("já existe (mantido): {}".format(caminho))
             continue
@@ -181,7 +184,16 @@ def merge_env(atual, novos):
     return [{"key": k, "value": v} for k, v in por_chave.items()]
 
 
-def configurar(cap, host, token_mcp, token_link, forcar_ssl):
+def nginx_config(proxy):
+    texto = NGINX_TEMPLATE.read_text(encoding="utf-8")
+    if texto.count("__WA_PROXY_SECRET__") != 1:
+        raise Erro("template nginx sem o marcador do segredo do proxy")
+    if not all(c.isalnum() or c in "-_" for c in proxy):
+        raise Erro("segredo do proxy com caractere inesperado")
+    return texto.replace("__WA_PROXY_SECRET__", proxy)
+
+
+def configurar(cap, host, token_mcp, token_link, proxy, forcar_ssl):
     d = cap.definicao()
     if d is None:
         cap.api("/api/v2/user/apps/appDefinitions/register", {"appName": APP, "hasPersistentData": True})
@@ -195,6 +207,7 @@ def configurar(cap, host, token_mcp, token_link, forcar_ssl):
             "MCP_TOKEN": token_mcp,
             "LINK_TOKEN": token_link,
             "PUBLIC_HOST": host,
+            "PROXY_SECRET": proxy,
             "DATA_DIR": "/data",
             "TRUST_PROXY": "true",
         },
@@ -213,12 +226,13 @@ def configurar(cap, host, token_mcp, token_link, forcar_ssl):
             "envVars": env,
             "volumes": [{"containerPath": "/data", "volumeName": VOLUME}],
             "forceSsl": bool(forcar_ssl or d.get("forceSsl")),
+            "customNginxConfig": nginx_config(proxy),
         }
     )
     for k in ("hasPersistentData", "deployedVersion", "versions", "isAppBuilding", "appDeployTokenConfig_", "hasDefaultSubDomainSsl", "customDomain", "networks"):
         novo.pop(k, None)
     cap.api("/api/v2/user/apps/appDefinitions/update", novo)
-    print("definição atualizada: instanceCount=1, porta 3000, volume /data, {} env vars (valores não impressos), forceSsl={}".format(len(env), novo["forceSsl"]))
+    print("definição atualizada: instanceCount=1, porta 3000, volume /data, nginx próprio (segredo do proxy), {} env vars (valores não impressos), forceSsl={}".format(len(env), novo["forceSsl"]))
     return d
 
 
@@ -285,8 +299,8 @@ def mcp(url, token, corpo):
     return status, h, payload(bruto)
 
 
-def verificar(host, token_mcp, token_link):
-    """Prova sem vínculo. Imprime só status e contagens."""
+def verificar(host, token_mcp, token_link, segredos, cap=None, provar_xff=True):
+    """Prova sem vínculo. Imprime só status e contagens; segredos nunca."""
     url = "https://" + host
     falhas = []
 
@@ -331,9 +345,39 @@ def verificar(host, token_mcp, token_link):
     s, h, b = http("GET", url + "/link", cabecalhos={"Authorization": basic(token_link)})
     texto = b.decode("utf-8", "replace")
     checa("/link com o token do link", s == 200 and "Abrir janela de vínculo" in texto and "<svg" not in texto, "HTTP {} página sem QR (janela fechada)".format(s))
+    s, _, _ = http("POST", url + "/mcp", init, {"Authorization": "Bearer " + token_mcp, "Origin": "http://" + host, "Accept": "application/json, text/event-stream"})
+    checa("Origin http:// (esquema errado)", s == 403, "HTTP {}".format(s))
+    s, _, _ = http("POST", url + "/mcp", init, {"Authorization": "Bearer " + token_mcp, "X-WA-Proxy-Auth": CANARIO, "X-Forwarded-Proto": "https", "Accept": "application/json, text/event-stream"})
+    checa("X-WA-Proxy-Auth forjado de fora é sobrescrito pelo nginx", s == 200, "HTTP {}".format(s))
+    s, _, _ = http("GET", url + "/healthz?c=" + CANARIO, cabecalhos={"User-Agent": CANARIO, "X-Canario": CANARIO})
+    checa("canário em query e cabeçalhos", s == 200, "HTTP {}".format(s))
+    if provar_xff:
+        # 10 falhas com X-Forwarded-For diferente a cada vez: se o nginx sobrescreve o XFF, todas contam para o
+        # MESMO IP e a 11ª (até com o token certo) leva 429. Efeito colateral: este IP fica 5 min bloqueado.
+        # As checagens acima já somaram algumas falhas; manda falhas com XFF sempre diferente até o 429.
+        # Se o app confiasse no XFF do cliente, cada tentativa teria chave nova e o 429 nunca viria.
+        visto = None
+        for i in range(12):
+            s, _, _ = http("POST", url + "/mcp", init, {"Authorization": "Bearer " + CANARIO + "x" * 30, "X-Forwarded-For": "10.77.0.{}".format(i), "Accept": "application/json, text/event-stream"})
+            if s == 429:
+                visto = i + 1
+                break
+        checa("XFF forjado não muda a chave do limitador", visto is not None, "429 na tentativa {} com XFF diferente a cada vez".format(visto))
+    if cap is not None:
+        time.sleep(3)
+        try:
+            logs = cap.api("/api/v2/user/apps/appData/{}/logs".format(APP)).get("logs", "")
+        except Erro as e:
+            logs = None
+            checa("logs do app", False, "não li os logs: {}".format(str(e)[:80]))
+        if logs is not None:
+            vazou = [n for n, v in segredos.items() if v and v in logs]
+            if CANARIO in logs:
+                vazou.append("canario")
+            checa("logs do app sem segredo nem canário", not vazou and len(logs) > 0, "{} bytes de log; vazamentos: {}".format(len(logs), ", ".join(vazou) or "nenhum"))
     if falhas:
         raise Erro("verificação falhou: " + ", ".join(falhas))
-    print("verificação ok: {} checagens".format(12))
+    print("verificação ok")
 
 
 def main():
@@ -341,41 +385,49 @@ def main():
     ap.add_argument("--gerar-tokens", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--so-verificar", action="store_true")
+    ap.add_argument("--sem-xff", action="store_true", help="pula a prova do XFF (ela bloqueia este IP por 5 min)")
     a = ap.parse_args()
     if a.gerar_tokens:
         gerar_tokens()
         return
     token_mcp = ler_arquivo_secreto(TOKEN_MCP)
     token_link = ler_arquivo_secreto(TOKEN_LINK)
-    if token_mcp == token_link:
-        raise Erro("os dois tokens são iguais")
+    proxy = ler_arquivo_secreto(TOKEN_PROXY)
+    if len({token_mcp, token_link, proxy}) != 3:
+        raise Erro("os segredos precisam ser diferentes entre si")
     url, senha = ler_env_caprover()
+    segredos = {"mcp-token": token_mcp, "link-token": token_link, "proxy-secret": proxy, "caprover": senha}
     cap = CapRover(url, senha)
     cap.login()
     host = "{}.{}".format(APP, cap.dominio_raiz())
     if a.so_verificar:
-        verificar(host, token_mcp, token_link)
+        verificar(host, token_mcp, token_link, segredos, cap, provar_xff=not a.sem_xff)
         return
     conteudo, membros = montar_tar()
     if a.dry_run:
         d = cap.definicao()
         print("dry-run: app {} {}; tar {} bytes, {} arquivos; host {}".format(APP, "existe" if d else "não existe", len(conteudo), len(membros), host))
         return
-    d = configurar(cap, host, token_mcp, token_link, forcar_ssl=False)
+    nginx_config(proxy)  # valida o template antes de mexer no CapRover
+    d = configurar(cap, host, token_mcp, token_link, proxy, forcar_ssl=False)
     versao = d.get("deployedVersion")
     enviar(cap, conteudo)
     esperar(cap, versao)
     ssl(cap)
-    configurar(cap, host, token_mcp, token_link, forcar_ssl=True)
-    for i in range(18):
+    configurar(cap, host, token_mcp, token_link, proxy, forcar_ssl=True)
+    # Espera o app responder pela borda HTTPS antes da verificação (que roda uma vez só: ela soma falhas
+    # de propósito no limitador e uma segunda rodada esbarraria no 429).
+    for i in range(36):
         try:
-            verificar(host, token_mcp, token_link)
-            return
+            s, _, _ = http("GET", "https://{}/healthz".format(host))
+            if s == 200:
+                break
+            print("aguardando /healthz: HTTP {}".format(s))
         except Erro as e:
-            if i == 17:
-                raise
-            print("aguardando ficar no ar ({}): nova tentativa em 10s".format(str(e)[:120]))
-            time.sleep(10)
+            print("aguardando /healthz: {}".format(str(e)[:100]))
+        time.sleep(10)
+    time.sleep(15)  # o update do forceSsl reinicia o serviço; dá tempo ao nginx recarregar
+    verificar(host, token_mcp, token_link, segredos, cap, provar_xff=not a.sem_xff)
 
 
 if __name__ == "__main__":

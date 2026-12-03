@@ -23,8 +23,9 @@ export function presentedSecret(header: string | undefined, allowBasic: boolean)
 }
 
 /**
- * Client IP. Behind CapRover's nginx, X-Forwarded-For is "<whatever the client sent>, <real client ip>":
- * nginx appends the address it saw, so only the LAST entry is trustworthy.
+ * Client IP. Only called with trustProxy=true after the proxy secret was verified. Our nginx template
+ * overwrites X-Forwarded-For with $remote_addr (one value); taking the LAST entry also stays correct if a
+ * proxy ever appends instead (the appended value is the one the proxy saw).
  */
 export function clientIp(req: IncomingMessage, trustProxy: boolean): string {
   if (trustProxy) {

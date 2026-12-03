@@ -174,3 +174,80 @@ describe('WhatsAppConnection', () => {
     expect(t.conn.state).toBe('connecting')
   })
 })
+
+describe('identity gating and generations (review r2 reproductions)', () => {
+  it('history of a foreign account that arrives BEFORE open is never stored', async () => {
+    const t = setup()
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    s.emit('messaging-history.set', { chats: [{ id: STRANGER_PN }], contacts: [{ id: STRANGER_PN, name: 'Estranho' }], messages: [{ key: { remoteJid: STRANGER_PN, id: 'H1' }, message: { conversation: 'historico alheio' }, messageTimestamp: 1 }] })
+    s.emit('messages.upsert', { messages: [{ key: { remoteJid: STRANGER_PN, id: 'U1' }, message: { conversation: 'alheia' }, messageTimestamp: 2 }] })
+    expect(t.store.counts()).toMatchObject({ messages: 0, chats: 0, contacts: 0 })
+    s.open(STRANGER_PN)
+    expect(t.conn.refused).toBe('account_mismatch')
+    expect(t.store.counts()).toMatchObject({ messages: 0, chats: 0, contacts: 0 })
+  })
+
+  it('events of the pinned account that arrive before open are kept and stored once verified', async () => {
+    const t = setup({ registered: true })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const s = t.last()
+    s.emit('messages.upsert', { messages: [{ key: { remoteJid: STRANGER_PN, id: 'U1' }, message: { conversation: 'ok' }, messageTimestamp: 2 }] })
+    expect(t.store.counts().messages).toBe(0)
+    s.open()
+    expect(t.store.counts().messages).toBe(1)
+  })
+
+  it('open without a phone-number identity is not treated as open', async () => {
+    const t = setup({ registered: true })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const s = t.last()
+    s.user = { lid: '900000000000001@lid' }
+    s.emit('connection.update', { connection: 'open' })
+    expect(t.conn.state).not.toBe('open')
+    expect(t.conn.socket).toBeNull()
+    expect(t.conn.binding()).toBeNull()
+  })
+
+  it('a pairing code that comes back after the window expired is refused', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    let resolve!: (c: string) => void
+    s.requestPairingCode = () => new Promise((r) => (resolve = r))
+    const pending = t.conn.requestPairingCode('5500000000001')
+    const win = t.timers.find((x) => x.ms === LINK_WINDOW_MS)!
+    t.tick(LINK_WINDOW_MS)
+    win.fn()
+    resolve('LATE1234')
+    await expect(pending).rejects.toThrow(/window closed/)
+  })
+
+  it('only one link window / connect in flight', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    await expect(t.conn.openLinkWindow()).rejects.toThrow(/already open/)
+    expect(t.sockets).toHaveLength(1)
+  })
+
+  it('binding changes on reconnect (generation) and is null for unverified sockets', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    expect(t.conn.binding()).toBeNull()
+    t.last().open()
+    const b1 = t.conn.binding()!
+    expect(b1.accountPn).toBe(OWNER_PN)
+    t.last().close(Disconnect.connectionLost)
+    t.timers.at(-1)!.fn()
+    await flush()
+    t.last().open()
+    expect(t.conn.stillBound(b1)).toBe(false)
+    expect(t.conn.binding()!.generation).toBeGreaterThan(b1.generation)
+  })
+})

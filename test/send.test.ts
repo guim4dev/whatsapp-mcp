@@ -1,8 +1,21 @@
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { Store } from '../src/db.js'
 import { SendBlocked, SendGuard, canonicalPn } from '../src/wa/send.js'
-import { ALICE_LID, ALICE_PN, BOB_PN, GROUP, OWNER_PN, memStore } from './fakes.js'
+import { ALICE_LID, ALICE_PN, BOB_PN, GROUP, OWNER_PN, memStore, tmpDir } from './fakes.js'
 
 const noSleep = async () => {}
+type B = { generation: number; accountPn: string }
+
+/** A controllable stand-in for the connection's verified binding. */
+function link(initial: B | null = { generation: 1, accountPn: OWNER_PN }) {
+  const l = {
+    current: initial,
+    binding: () => l.current,
+    stillBound: (b: B) => !!l.current && l.current.generation === b.generation && l.current.accountPn === b.accountPn,
+  }
+  return l
+}
 
 function guard(opts: Partial<ConstructorParameters<typeof SendGuard>[1]> = {}, store = memStore()) {
   store.setMeta('account_pn', OWNER_PN)
@@ -18,7 +31,9 @@ const reason = (fn: () => unknown) => {
   return 'passed'
 }
 
-describe('send guard', () => {
+const ok = async () => 'ok'
+
+describe('send guard: policy', () => {
   it('is disabled by default config', () => {
     const { g } = guard({ allowSend: false })
     expect(reason(() => g.check(ALICE_PN, 'oi'))).toBe('disabled')
@@ -45,41 +60,104 @@ describe('send guard', () => {
     expect(reason(() => noSelf.check(OWNER_PN, 'oi'))).toBe('not_allowlisted')
   })
 
-  it('rate limit is consumed before the send and survives a new guard (restart)', async () => {
+  it('rejects empty and oversized text', () => {
+    const { g } = guard()
+    expect(reason(() => g.check(ALICE_PN, '  '))).toBe('invalid')
+    expect(reason(() => g.check(ALICE_PN, 'x'.repeat(5000)))).toBe('invalid')
+  })
+})
+
+describe('send guard: admission and binding', () => {
+  it('quota is consumed before the send, a lost reply still counts, and a restart does not reset it', async () => {
     const { g, store } = guard()
-    await g.run(ALICE_PN, 'um', 0, noSleep, async () => 'ok')
-    await g.run(ALICE_PN, 'dois', 0, noSleep, async () => {
+    await g.run(ALICE_PN, 'um', link(), 0, noSleep, ok)
+    await g.run(ALICE_PN, 'dois', link(), 0, noSleep, async () => {
       throw new Error('reply lost')
     }).catch(() => {})
     const restarted = new SendGuard(store, { allowSend: true, allowlist: [ALICE_PN], perMinute: 2, perHour: 10, perDay: 20 })
-    expect(reason(() => restarted.check(ALICE_PN, 'tres'))).toBe('rate_minute')
+    await expect(restarted.run(ALICE_PN, 'tres', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_minute' })
   })
 
-  it('hour and day limits', () => {
+  it('hour and day limits', async () => {
     let now = 1_700_000_000_000
     const { g, store } = guard({ perMinute: 100, perHour: 3, perDay: 4, now: () => now })
     for (let i = 0; i < 3; i++) store.recordSend(ALICE_PN, Math.floor(now / 1000) - 100)
-    expect(reason(() => g.check(ALICE_PN, 'x'))).toBe('rate_hour')
+    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_hour' })
     now += 2 * 3600 * 1000
     store.recordSend(ALICE_PN, Math.floor(now / 1000) - 7200 + 10)
-    expect(reason(() => g.check(ALICE_PN, 'x'))).toBe('rate_day')
+    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_day' })
   })
 
-  it('concurrent sends: only one runs; the other is refused without sending', async () => {
+  it('two database connections (two processes) cannot both take the last slot', () => {
+    const file = path.join(tmpDir(), 'shared.db')
+    const a = new Store(file)
+    const b = new Store(file)
+    const limits = { perMinute: 1, perHour: 10, perDay: 10 }
+    // Interleave: both "see" an empty log first, then both try to admit.
+    expect(a.sendsSince(0)).toBe(0)
+    expect(b.sendsSince(0)).toBe(0)
+    const r1 = a.admitSend(ALICE_PN, 1000, limits)
+    const r2 = b.admitSend(ALICE_PN, 1000, limits)
+    expect([r1, r2].filter((r) => r === null)).toHaveLength(1)
+    expect(a.sendsSince(0)).toBe(1)
+    a.close()
+    b.close()
+  })
+
+  it('concurrent sends in one process: only one runs; the other is refused without sending', async () => {
     const { g } = guard({ perMinute: 10 })
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
     const sent: string[] = []
-    const first = g.run(ALICE_PN, 'a', 0, () => gate, async (j) => sent.push(j))
-    await expect(g.run(ALICE_PN, 'b', 0, noSleep, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'busy' })
+    const first = g.run(ALICE_PN, 'a', link(), 0, () => gate, async (j) => sent.push(j))
+    await expect(g.run(ALICE_PN, 'b', link(), 0, noSleep, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'busy' })
     release()
     await first
     expect(sent).toEqual([ALICE_PN])
   })
 
-  it('rejects empty and oversized text', () => {
-    const { g } = guard()
-    expect(reason(() => g.check(ALICE_PN, '  '))).toBe('invalid')
-    expect(reason(() => g.check(ALICE_PN, 'x'.repeat(5000)))).toBe('invalid')
+  it('refuses when the link is not verified, and when it changes during the delay', async () => {
+    const { g } = guard({ perMinute: 10 })
+    await expect(g.run(ALICE_PN, 'x', link(null), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'stale' })
+    const l = link()
+    const sent: string[] = []
+    const swap = async () => {
+      l.current = { generation: 2, accountPn: OWNER_PN } // reconnect happened while waiting
+    }
+    await expect(g.run(ALICE_PN, 'x', l, 0, swap, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'stale' })
+    const l2 = link()
+    await expect(
+      g.run(ALICE_PN, 'x', l2, 0, async () => {
+        l2.current = { generation: 1, accountPn: BOB_PN } // another account
+      }, async (j) => sent.push(j)),
+    ).rejects.toMatchObject({ reason: 'stale' })
+    expect(sent).toHaveLength(0)
+  })
+
+  it('refuses without the single-owner lease', async () => {
+    let owner = false
+    const { g } = guard({ isOwner: () => owner })
+    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'lease' })
+    owner = true
+    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).resolves.toMatchObject({ jid: ALICE_PN })
+  })
+})
+
+describe('single-owner lease', () => {
+  it('second instance waits until the first releases or goes stale', () => {
+    const file = path.join(tmpDir(), 'lease.db')
+    const a = new Store(file)
+    const b = new Store(file)
+    expect(a.acquireLease('A', 1000, 30_000)).toBe(true)
+    expect(b.acquireLease('B', 2000, 30_000)).toBe(false)
+    expect(a.renewLease('A', 20_000)).toBe(true)
+    expect(b.acquireLease('B', 40_000, 30_000)).toBe(false)
+    expect(b.acquireLease('B', 60_000, 30_000)).toBe(true) // A stale
+    expect(a.renewLease('A', 61_000)).toBe(false) // A learns it lost the lease
+    expect(a.holdsLease('A', 61_000, 30_000)).toBe(false)
+    b.releaseLease('B')
+    expect(a.acquireLease('A', 62_000, 30_000)).toBe(true)
+    a.close()
+    b.close()
   })
 })

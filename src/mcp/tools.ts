@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { ChatKind, ChatRow, MessageRow, Store } from '../db.js'
 import { maskJid } from '../log.js'
 import { isoInZone, parseWhen } from '../time.js'
-import type { LinkState, SocketLike } from '../wa/connection.js'
+import type { Binding, LinkState, SocketLike } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
 import { SendBlocked, type SendGuard, humanDelayMs } from '../wa/send.js'
 
@@ -16,6 +16,9 @@ export type ConnectionView = {
   me: { pn: string | null; lid: string | null; name: string | null } | null
   lastDisconnect: { code: number | null; action: string; at: number } | null
   stopped: boolean
+  refused: string | null
+  binding(): Binding | null
+  stillBound(b: Binding): boolean
 }
 
 export type ToolContext = {
@@ -68,13 +71,17 @@ export function createMcpServer(ctx: ToolContext): McpServer {
   const sleep = ctx.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
   const iso = (ts: number | null | undefined) => isoInZone(ts ?? null, timeZone)
 
-  /** Data tools read the local database; they still refuse while there is no linked account. */
+  /**
+   * Data tools read the local database, which only ever holds data of the pinned (verified) account.
+   * They refuse while there is no link, after a logout, and after a foreign account was refused.
+   */
   const requireLinked = () => {
+    if (conn.refused || !store.getMeta('account_pn')) throw new ToolError(stateMessage(conn.state === 'open' ? 'awaiting_link' : conn.state))
     if (conn.state === 'awaiting_link' || conn.state === 'logged_out') throw new ToolError(stateMessage(conn.state))
   }
   const requireOpen = (): SocketLike => {
     const s = conn.socket
-    if (conn.state !== 'open' || !s) throw new ToolError(stateMessage(conn.state))
+    if (conn.state !== 'open' || !s || !conn.binding()) throw new ToolError(stateMessage(conn.state))
     return s
   }
 
@@ -338,10 +345,10 @@ export function createMcpServer(ctx: ToolContext): McpServer {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     wrap(async (a: { to: string; text: string }) => {
-      guard.check(a.to, a.text) // policy errors first (disabled, not allowlisted, rate)
+      guard.check(a.to, a.text) // policy errors first (disabled, not allowlisted, invalid)
       requireOpen()
-      const { jid, result } = await guard.run(a.to, a.text, humanDelayMs(), sleep, async (target) => {
-        const sock = requireOpen() // re-checked after the delay: the link may have dropped
+      const { jid, result } = await guard.run(a.to, a.text, conn, humanDelayMs(), sleep, async (target) => {
+        const sock = requireOpen() // guard.run already re-checked that the verified link did not change
         return sock.sendMessage(target, { text: a.text })
       })
       return { sent: true, to: jid, id: result?.key?.id ?? null, at: iso(Math.floor(Date.now() / 1000)) }

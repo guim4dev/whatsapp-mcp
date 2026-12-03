@@ -1,61 +1,90 @@
 import pino, { type DestinationStream, type Logger } from 'pino'
 
 /**
- * Logging contract (allowlist, not blocklist):
- * - every log line is a fixed event code (`evt`) plus fields from ALLOWED_FIELDS;
- * - string values must be short, lowercase "code-like" tokens; anything else is replaced by "[x]";
- * - error objects are reduced to their class name;
- * - the free-text "msg" is always the event code;
- * - no jid, phone number (not even partial), QR, pairing code, header, token or message body is ever logged.
+ * Logging contract: closed lists, not patterns.
+ * - Every line is `evt` (one of EVENTS) plus fields from the known field sets.
+ * - Each string field has its own closed set of values; anything else becomes "other".
+ * - Numeric fields keep finite numbers only.
+ * - Error objects become `errType`, itself one of ERROR_TYPES (else "other").
+ * - Free text and interpolation arguments are dropped.
+ * So no jid, number, QR, pairing code, header, token, name, message body or exception text can reach the log,
+ * whatever code (ours or a library's) produced the value.
  */
-export const ALLOWED_FIELDS = new Set([
-  'evt',
-  'state',
-  'action',
-  'code',
-  'status',
-  'method',
-  'route',
-  'port',
-  'count',
-  'chats',
-  'contacts',
-  'messages',
-  'groups',
-  'removed',
-  'attempt',
-  'delayMs',
-  'sendEnabled',
-  'errType',
-  'mod',
-  'signal',
+export const EVENTS = new Set([
+  'listening',
+  'shutting_down',
+  'retention_prune',
+  'unauthorized',
+  'forbidden',
+  'request_failed',
+  'waiting_for_link_window',
+  'link_window_opened',
+  'link_window_closed',
+  'link_window_requested',
+  'pairing_code_issued',
+  'whatsapp_open',
+  'whatsapp_closed',
+  'whatsapp_start_failed',
+  'identity_missing',
+  'account_mismatch',
+  'creds_save_failed',
+  'reconnect_failed',
+  'group_refresh_failed',
+  'history_chunk_stored',
+  'ingest_failed',
+  'ingest_buffer_overflow',
+  'baileys_log',
+  'lease_waiting',
+  'lease_acquired',
+  'lease_lost',
+  'send_ok',
+  'send_refused',
+  'uncaught_exception',
+  'unhandled_rejection',
 ])
 
-const SAFE_STRING = /^[A-Za-z0-9_./:-]{0,48}$/
-const ROUTES = new Set(['/healthz', '/mcp', '/link', '/link/open', '/link/pair', 'other'])
+const ENUMS: Record<string, Set<string>> = {
+  evt: EVENTS,
+  state: new Set(['awaiting_link', 'connecting', 'open', 'logged_out']),
+  action: new Set(['reconnect', 'restart', 'relink', 'stop', 'refuse', 'expired', 'linked', 'stopped']),
+  route: new Set(['/healthz', '/mcp', '/link', '/link/open', '/link/pair', 'other']),
+  method: new Set(['GET', 'POST', 'DELETE', 'HEAD', 'other']),
+  mod: new Set(['baileys']),
+  signal: new Set(['SIGTERM', 'SIGINT']),
+  reason: new Set(['proxy', 'https', 'host', 'origin', 'csrf', 'disabled', 'not_allowlisted', 'rate_minute', 'rate_hour', 'rate_day', 'invalid', 'busy', 'stale', 'lease']),
+  event: new Set(['history', 'upsert', 'update', 'delete', 'chats.upsert', 'chats.update', 'chats.delete', 'contacts.upsert', 'contacts.update', 'lid', 'groups.upsert', 'groups.update']),
+}
+
+export const ERROR_TYPES = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'AbortError', 'SendBlocked', 'LinkError', 'Boom', 'other'])
+
+const NUMBERS = new Set(['code', 'status', 'port', 'count', 'chats', 'contacts', 'messages', 'groups', 'removed', 'attempt', 'delayMs'])
+const BOOLEANS = new Set(['sendEnabled'])
 
 export function safeRoute(path: string): string {
-  return ROUTES.has(path) ? path : 'other'
+  return ENUMS.route!.has(path) ? path : 'other'
 }
 
-function safeValue(key: string, v: unknown): unknown {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null
-  if (typeof v === 'boolean' || v === null) return v
-  if (typeof v === 'string') return SAFE_STRING.test(v) && !/\d{4,}/.test(v) ? v : '[x]'
-  if (key === 'errType' && v instanceof Error) return v.name
-  return '[x]'
+function errType(e: unknown): string {
+  if (!(e instanceof Error)) return 'other'
+  const name = e.constructor?.name
+  return name && ERROR_TYPES.has(name) ? name : 'other'
 }
 
-/** Keeps only allowlisted fields with safe values. Errors (`err`) become `errType`. */
+/** Keeps only known fields; every value is checked against its closed set. */
 export function strictFields(obj: Record<string, unknown> | null | undefined): Record<string, unknown> {
-  if (!obj) return {}
   const out: Record<string, unknown> = {}
+  if (!obj) return out
   for (const [k, v] of Object.entries(obj)) {
-    if (k === 'err' && v instanceof Error) {
-      out.errType = SAFE_STRING.test(v.name) ? v.name : 'Error'
-      continue
+    if (k === 'err' || k === 'errType') {
+      if (v === undefined) continue
+      out.errType = typeof v === 'string' ? (ERROR_TYPES.has(v) ? v : 'other') : errType(v)
+    } else if (NUMBERS.has(k)) {
+      out[k] = typeof v === 'number' && Number.isFinite(v) ? v : null
+    } else if (BOOLEANS.has(k)) {
+      out[k] = typeof v === 'boolean' ? v : null
+    } else if (ENUMS[k]) {
+      out[k] = typeof v === 'string' && ENUMS[k]!.has(v) ? v : 'other'
     }
-    if (ALLOWED_FIELDS.has(k)) out[k] = safeValue(k, v)
   }
   return out
 }
@@ -72,12 +101,16 @@ export function createLogger(level = 'info', destination?: DestinationStream): L
       },
       hooks: {
         logMethod(args, method) {
-          // Only the first object argument survives; free-text messages and interpolation args are dropped.
+          // Only the first object argument survives; the event name must be a known event.
           const first = args[0]
-          const obj = typeof first === 'object' && first !== null ? { ...(first as object) } : {}
-          const evt = typeof first === 'string' ? first : typeof args[1] === 'string' ? args[1] : 'log'
-          const code = SAFE_STRING.test(evt.replace(/ /g, '_')) ? evt.replace(/ /g, '_') : 'log'
-          return method.call(this, { ...obj, evt: code } as never)
+          const obj =
+            first instanceof Error ? { err: first } : typeof first === 'object' && first !== null ? { ...(first as object) } : {}
+          const evt = typeof first === 'string' ? first : typeof args[1] === 'string' ? args[1] : 'other'
+          // Reduce errors here, before pino sees them: pino would copy err.message into the line.
+          const { err, ...rest } = obj as Record<string, unknown>
+          const clean: Record<string, unknown> = { ...rest, evt }
+          if (err !== undefined) clean.errType = errType(err)
+          return method.call(this, clean as never)
         },
       },
     },
@@ -87,13 +120,13 @@ export function createLogger(level = 'info', destination?: DestinationStream): L
 
 /**
  * Logger handed to Baileys. Baileys logs whole protocol nodes, messages and keys at every level,
- * so we never forward its content: only warn/error/fatal become a fixed line with the level and error class.
+ * so we never forward its content: only warn/error/fatal become a fixed line with a known error class.
  */
 export function baileysLogger(log: Logger): any {
   const make = (): any => {
     const forward = (level: 'warn' | 'error') => (obj: unknown) => {
-      const errType = obj instanceof Error ? obj.name : (obj as { err?: unknown })?.err instanceof Error ? ((obj as { err: Error }).err.name) : undefined
-      log[level]({ mod: 'baileys', errType }, 'baileys_log')
+      const e = obj instanceof Error ? obj : (obj as { err?: unknown })?.err
+      log[level]({ mod: 'baileys', err: e instanceof Error ? e : undefined }, 'baileys_log')
     }
     const noop = () => {}
     return {

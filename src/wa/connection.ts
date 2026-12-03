@@ -79,14 +79,20 @@ export type ConnectionDeps = {
 export const LINK_WINDOW_MS = 10 * 60_000
 export const PAIRING_COOLDOWN_MS = 60_000
 export const PAIRING_MAX_PER_WINDOW = 3
+export const MAX_BUFFERED_EVENTS = 10_000
 
 export class LinkError extends Error {}
 
+/** The verified, live link: what an operation must still match when it completes. */
+export type Binding = { generation: number; accountPn: string }
+
 /**
  * Owns the Baileys socket and the link lifecycle.
- * Without a saved session nothing connects until the owner opens a link window (/link/open);
- * the window closes by itself after LINK_WINDOW_MS. A logout never reopens a window automatically.
- * The first linked account is pinned: a different account is logged out and refused.
+ * - Without a saved session nothing connects until the owner opens a link window (/link/open);
+ *   the window closes by itself after LINK_WINDOW_MS. A logout never reopens a window.
+ * - Every socket has a generation. Callbacks and in-flight operations of an older generation are ignored.
+ * - Data events are buffered until the socket's identity is verified against the pinned account;
+ *   a foreign account is logged out and its buffered events are discarded unseen.
  */
 export class WhatsAppConnection {
   state: LinkState = 'awaiting_link'
@@ -96,11 +102,17 @@ export class WhatsAppConnection {
   stopped = false
   refused: 'account_mismatch' | null = null
   linkWindowUntil: number | null = null
+  /** Incremented for every new socket and every window change; stale results compare against it. */
+  generation = 0
+  private windowGeneration = 0
+  private verifiedGeneration = -1
   private pairingRequests: number[] = []
   private sock: SocketLike | null = null
+  private connecting: Promise<void> | null = null
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
+  private buffer: { event: string; arg: unknown; fn: (a: unknown) => void }[] = []
   private readonly ingestor: Ingestor
 
   constructor(private readonly deps: ConnectionDeps) {
@@ -119,8 +131,22 @@ export class WhatsAppConnection {
     if (t) (this.deps.clearTimer ?? ((x) => clearTimeout(x as NodeJS.Timeout)))(t)
   }
 
+  /** The socket, only while open AND verified for the pinned account. */
   get socket(): SocketLike | null {
-    return this.state === 'open' ? this.sock : null
+    return this.state === 'open' && this.verifiedGeneration === this.generation ? this.sock : null
+  }
+
+  /** Current verified binding, or null. Operations capture it and re-check it before acting. */
+  binding(): Binding | null {
+    const pn = this.deps.store.getMeta('account_pn')
+    if (!this.socket || !pn || this.me?.pn !== pn) return null
+    return { generation: this.generation, accountPn: pn }
+  }
+
+  /** True when `b` is still the live verified binding. */
+  stillBound(b: Binding): boolean {
+    const cur = this.binding()
+    return !!cur && cur.generation === b.generation && cur.accountPn === b.accountPn
   }
 
   get linkWindowOpen(): boolean {
@@ -151,22 +177,52 @@ export class WhatsAppConnection {
     await this.connect()
   }
 
-  private async connect(): Promise<void> {
+  /** At most one connect in flight. */
+  private connect(): Promise<void> {
+    if (this.connecting) return this.connecting
+    this.connecting = this.doConnect().finally(() => {
+      this.connecting = null
+    })
+    return this.connecting
+  }
+
+  private async doConnect(): Promise<void> {
+    const gen = ++this.generation
+    this.buffer = []
     const auth = await this.deps.loadAuth(this.deps.authDir)
+    if (gen !== this.generation || this.stopped) return
     const registered = !!(auth.state.creds.registered || auth.state.creds.me?.id)
     if (registered) this.state = 'connecting'
     const sock = await this.deps.createSocket(auth.state)
+    if (gen !== this.generation || this.stopped) {
+      try {
+        sock.end(undefined)
+      } catch {
+        /* ignore */
+      }
+      return
+    }
     this.sock = sock
+    const live = () => sock === this.sock && gen === this.generation
     sock.ev.on('creds.update', () => {
-      if (sock !== this.sock) return // never write creds of a dead socket (e.g. after a logout wipe)
+      if (!live() || this.refused) return // never write creds of a dead or refused socket
       auth.saveCreds().catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
     })
-    sock.ev.on('connection.update', (u: any) => this.onConnectionUpdate(sock, u))
+    sock.ev.on('connection.update', (u: any) => {
+      if (live()) this.onConnectionUpdate(sock, gen, u)
+    })
     this.ingestor.bind({
       on: (event, fn) =>
         sock.ev.on(event, (arg) => {
-          // Data from a refused (foreign) account is never stored.
-          if (sock === this.sock && !this.refused) fn(arg)
+          if (!live() || this.refused) return
+          if (this.verifiedGeneration === gen) {
+            fn(arg)
+          } else if (this.buffer.length < MAX_BUFFERED_EVENTS) {
+            // Not verified yet: hold the event until onOpen proves the identity.
+            this.buffer.push({ event, arg, fn })
+          } else {
+            this.deps.log.warn({ count: this.buffer.length }, 'ingest_buffer_overflow')
+          }
         }),
     })
   }
@@ -174,12 +230,17 @@ export class WhatsAppConnection {
   /** Opens a link window: starts a socket so WhatsApp hands us a QR / accepts a pairing code. */
   async openLinkWindow(): Promise<void> {
     if (this.state === 'open') throw new LinkError('already linked')
-    if (this.hasSession() && this.sock) throw new LinkError('a session exists and is connecting')
+    if (this.linkWindowOpen) throw new LinkError('a link window is already open')
+    if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
     this.refused = null
+    this.windowGeneration++
     this.linkWindowUntil = this.now() + LINK_WINDOW_MS
     this.pairingRequests = []
     this.clearTimer(this.windowTimer)
-    this.windowTimer = this.setTimer(() => this.closeLinkWindow('expired'), LINK_WINDOW_MS)
+    const wg = this.windowGeneration
+    this.windowTimer = this.setTimer(() => {
+      if (wg === this.windowGeneration) this.closeLinkWindow('expired')
+    }, LINK_WINDOW_MS)
     this.deps.log.info({ state: this.state }, 'link_window_opened')
     if (!this.sock) await this.connect()
   }
@@ -187,11 +248,13 @@ export class WhatsAppConnection {
   closeLinkWindow(reason: 'expired' | 'linked' | 'stopped'): void {
     this.clearTimer(this.windowTimer)
     this.windowTimer = null
+    this.windowGeneration++
     this.linkWindowUntil = null
     this.pairingRequests = []
     this.qr = null
     this.deps.log.info({ action: reason }, 'link_window_closed')
     if (reason === 'expired' && this.state !== 'open' && !this.hasSession()) {
+      this.generation++ // invalidates the window socket and anything in flight on it
       this.dropSocket()
     }
   }
@@ -199,6 +262,7 @@ export class WhatsAppConnection {
   private dropSocket(): void {
     const s = this.sock
     this.sock = null
+    this.buffer = []
     try {
       s?.end(undefined)
     } catch {
@@ -206,76 +270,111 @@ export class WhatsAppConnection {
     }
   }
 
-  private onConnectionUpdate(sock: SocketLike, u: { connection?: string; qr?: string; lastDisconnect?: { error?: any } }): void {
-    if (sock !== this.sock) return // stale socket
+  private onConnectionUpdate(sock: SocketLike, gen: number, u: { connection?: string; qr?: string; lastDisconnect?: { error?: any } }): void {
     if (u.qr) {
-      // A QR is only kept while a window is open; otherwise it is discarded.
+      // A QR is only kept while a window is open and no pairing code was issued.
       if (this.linkWindowOpen && this.pairingRequests.length === 0) {
         this.qr = u.qr
         this.state = 'awaiting_link'
       } else if (!this.linkWindowOpen) {
+        this.generation++
         this.dropSocket()
         if (this.state !== 'logged_out') this.state = 'awaiting_link'
         return
       }
     }
     if (u.connection === 'connecting' && !this.qr && this.state !== 'logged_out') this.state = 'connecting'
-    if (u.connection === 'open') this.onOpen(sock)
+    if (u.connection === 'open') this.onOpen(sock, gen)
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode ?? u.lastDisconnect?.error?.statusCode
       this.onClose(typeof code === 'number' ? code : undefined)
     }
   }
 
-  private onOpen(sock: SocketLike): void {
-    const pn = normalizeJid(sock.user?.id)
-    const lid = normalizeJid(sock.user?.lid)
-    const pinned = this.deps.store.getMeta('account_pn')
-    if (pinned && pn && pinned !== pn) {
-      // A different account linked: refuse it, log it out, never mix its data with the pinned account.
+  private refuse(sock: SocketLike, evt: 'account_mismatch' | 'identity_missing'): void {
+    this.buffer = [] // events of an unverified identity are discarded unseen
+    this.generation++
+    this.sock = null
+    this.qr = null
+    this.deps.log.warn({ action: 'refuse' }, evt)
+    if (this.linkWindowUntil) this.closeLinkWindow('stopped')
+    if (evt === 'account_mismatch') {
       this.refused = 'account_mismatch'
       this.state = 'logged_out'
-      this.qr = null
-      this.deps.log.warn({ action: 'refuse' }, 'account_mismatch')
-      this.closeLinkWindow('stopped')
-      const logout = sock.logout?.('account mismatch')
-      this.sock = null
-      ;(logout ?? Promise.resolve()).catch(() => {}).finally(() => {
-        try {
-          sock.end(undefined)
-        } catch {
-          /* ignore */
-        }
-        this.wipeAuth()
-      })
+      ;(sock.logout?.('account mismatch') ?? Promise.resolve())
+        .catch(() => {})
+        .finally(() => {
+          try {
+            sock.end(undefined)
+          } catch {
+            /* ignore */
+          }
+          this.wipeAuth()
+        })
+    } else {
+      try {
+        sock.end(undefined)
+      } catch {
+        /* ignore */
+      }
+      this.state = 'connecting'
+      if (this.hasSession()) this.schedule(backoffMs(this.attempt++))
+      else this.state = 'awaiting_link'
+    }
+  }
+
+  private onOpen(sock: SocketLike, gen: number): void {
+    const pn = normalizeJid(sock.user?.id)
+    const lid = normalizeJid(sock.user?.lid)
+    if (!pn || !pn.endsWith('@s.whatsapp.net')) {
+      this.refuse(sock, 'identity_missing')
       return
     }
-    if (!pinned && pn) this.deps.store.setMeta('account_pn', pn)
+    const pinned = this.deps.store.getMeta('account_pn')
+    if (pinned && pinned !== pn) {
+      this.refuse(sock, 'account_mismatch')
+      return
+    }
+    if (!pinned) this.deps.store.setMeta('account_pn', pn)
     this.state = 'open'
     this.qr = null
     this.attempt = 0
     this.refused = null
     this.me = { pn, lid, name: sock.user?.name ?? null }
-    if (pn) this.deps.store.setMeta('me_pn', pn)
-    if (lid) this.deps.store.setMeta('me_lid', lid)
-    if (pn && lid) this.deps.store.setLidMapping(lid, pn)
+    this.deps.store.setMeta('me_pn', pn)
+    if (lid) {
+      this.deps.store.setMeta('me_lid', lid)
+      this.deps.store.setLidMapping(lid, pn)
+    }
     if (this.linkWindowUntil) this.closeLinkWindow('linked')
-    this.deps.log.info({ state: 'open' }, 'whatsapp_open')
-    this.refreshGroups(sock).catch((err) => this.deps.log.warn({ err }, 'group_refresh_failed'))
+    this.verifiedGeneration = gen
+    const held = this.buffer
+    this.buffer = []
+    for (const e of held) {
+      try {
+        e.fn(e.arg)
+      } catch {
+        /* each handler already logs its own failure */
+      }
+    }
+    this.deps.log.info({ state: 'open', count: held.length }, 'whatsapp_open')
+    this.refreshGroups(sock, gen).catch((err) => this.deps.log.warn({ err }, 'group_refresh_failed'))
   }
 
-  private async refreshGroups(sock: SocketLike): Promise<void> {
+  private async refreshGroups(sock: SocketLike, gen: number): Promise<void> {
     if (!sock.groupFetchAllParticipating) return
     const all = await sock.groupFetchAllParticipating()
-    if (sock !== this.sock) return
+    if (gen !== this.generation || this.verifiedGeneration !== gen) return
     this.ingestor.onGroups(Object.values(all))
   }
 
   private onClose(code: number | undefined): void {
     const action = classifyDisconnect(code)
     this.lastDisconnect = { code: code ?? null, action, at: this.now() }
+    this.generation++
     this.sock = null
     this.qr = null
+    this.buffer = []
     this.deps.log.warn({ code: code ?? null, action }, 'whatsapp_closed')
     if (this.stopped) return
     if (action === 'stop') {
@@ -287,15 +386,15 @@ export class WhatsAppConnection {
       this.wipeAuth()
       this.state = 'logged_out'
       this.me = null
-      this.closeLinkWindow('stopped')
+      if (this.linkWindowUntil) this.closeLinkWindow('stopped')
       return // no automatic new window: the owner opens one at /link
     }
-    if (this.state !== 'awaiting_link') this.state = 'connecting'
     // Without a session and without an open window there is nothing to reconnect to.
     if (!this.hasSession() && !this.linkWindowOpen && action !== 'restart') {
       this.state = 'awaiting_link'
       return
     }
+    if (this.state !== 'awaiting_link') this.state = 'connecting'
     this.schedule(action === 'restart' ? 0 : backoffMs(this.attempt++))
   }
 
@@ -327,15 +426,23 @@ export class WhatsAppConnection {
     const last = this.pairingRequests[this.pairingRequests.length - 1]
     if (last !== undefined && now - last < PAIRING_COOLDOWN_MS) throw new LinkError('wait a minute before asking for another code')
     if (this.pairingRequests.length >= PAIRING_MAX_PER_WINDOW) throw new LinkError('too many codes in this window; open a new window')
-    if (!this.sock) throw new LinkError('socket not ready, try again in a few seconds')
+    const sock = this.sock
+    if (!sock) throw new LinkError('socket not ready, try again in a few seconds')
+    const gen = this.generation
+    const wg = this.windowGeneration
     this.pairingRequests.push(now)
-    const code = await this.sock.requestPairingCode(digits)
-    this.qr = null // one active method at a time: the QR is dropped once a code is issued
+    this.qr = null // one active method at a time: the QR is dropped once a code is requested
+    const code = await sock.requestPairingCode(digits)
+    // The window may have expired or the socket changed while we waited: the code is then worthless.
+    if (gen !== this.generation || wg !== this.windowGeneration || sock !== this.sock || !this.linkWindowOpen) {
+      throw new LinkError('the link window closed; open a new one')
+    }
     return code
   }
 
   stop(): void {
     this.stopped = true
+    this.generation++
     this.clearTimer(this.timer)
     this.clearTimer(this.windowTimer)
     this.dropSocket()

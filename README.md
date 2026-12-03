@@ -37,9 +37,14 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
   - `MCP_TOKEN`: `Authorization: Bearer` em `/mcp`. Vai para os clientes MCP.
   - `LINK_TOKEN`: senha do HTTP Basic em `/link`. Só o Guima usa. O token do MCP não abre `/link`.
   - Comparação em tempo constante; 401 sem detalhe; 10 falhas em 5 min por IP → 429 por 5 min.
-- **Borda:** só HTTPS (o CapRover força o redirecionamento; requisição que chega como `http` leva 403).
-  `PUBLIC_HOST` fixa o Host esperado; `Origin` de outro site leva 403. O IP do limitador é o último valor do
-  `X-Forwarded-For` (o que o nginx do CapRover anexa).
+- **Borda (nginx próprio do app).** O deploy instala no app um template nginx (`deploy/nginx-app.conf.ejs`, o
+  padrão do CapRover 1.16.0 com 3 mudanças): sobrescreve `X-Forwarded-For` com o IP real, define
+  `X-Forwarded-Proto` e acrescenta `X-WA-Proxy-Auth` com um terceiro segredo (`PROXY_SECRET`). O app recusa (403)
+  qualquer requisição a `/mcp` e `/link` sem esse segredo: outro container da rede do CapRover que fale direto com
+  o app não passa. Só HTTPS (`X-Forwarded-Proto` diferente de `https` → 403). `PUBLIC_HOST` fixa o Host; `Origin`
+  diferente de `https://PUBLIC_HOST` → 403. Corpo máximo 1 MB.
+- **Dona única do volume.** Um lease no SQLite garante que só uma instância roda o socket do WhatsApp e envia;
+  numa troca de deploy a nova espera a antiga soltar (ou o lease vencer em 30 s).
 - **Vínculo sob janela explícita.** Sem sessão salva, o servidor não conecta e não existe QR. Em `/link`, o botão
   "Abrir janela de vínculo" abre 10 minutos com QR e código de pareamento (1 código por minuto, até 3 por janela).
   A janela fecha sozinha. Um logout nunca reabre a janela sozinho.
@@ -67,28 +72,34 @@ Quem liga o envio é o Guima, no painel do CapRover (env vars do app), seguido d
 |---|---|---|
 | `MCP_TOKEN` | obrigatória (≥ 32) | Bearer do `/mcp` |
 | `LINK_TOKEN` | obrigatória (≥ 32, diferente) | senha do `/link` |
-| `PUBLIC_HOST` | vazio | host público esperado (o deploy preenche) |
+| `PUBLIC_HOST` | obrigatória com proxy | host público esperado (o deploy preenche) |
+| `PROXY_SECRET` | obrigatória com proxy (≥ 32) | segredo que só o nginx do app envia (o deploy preenche) |
 | `DATA_DIR` | `/data` | sessão e banco |
 | `ALLOW_SEND` | `false` | liga o envio |
 | `SEND_ALLOWLIST` | `self` | números separados por vírgula, e `self` |
 | `SEND_RATE_PER_MIN` / `_HOUR` / `_DAY` | 5 / 20 / 50 | limites de envio |
 | `RETENTION_DAYS` | `0` | 0 = guardar tudo; N = apagar mensagens mais velhas que N dias |
 | `TZ_OUT` | `America/Sao_Paulo` | fuso das datas na saída |
-| `TRUST_PROXY` | `true` | atrás do nginx do CapRover |
+| `TRUST_PROXY` | `true` | atrás do nginx do app; `false` só para rodar local |
 
 ## Deploy no CapRover
 
 Pré-requisito: `~/.config/caprover-personal/personal.env` (600) com `CAPROVER_URL` e `CAPROVER_PASSWORD`.
 
 ```bash
-python3 scripts/deploy_caprover.py --gerar-tokens   # cria ~/.config/whatsapp-mcp/{mcp-token,link-token} (600)
+python3 scripts/deploy_caprover.py --gerar-tokens   # cria ~/.config/whatsapp-mcp/{mcp-token,link-token,proxy-secret} (600)
 python3 scripts/deploy_caprover.py --dry-run
 python3 scripts/deploy_caprover.py                  # cria/atualiza o app, build no host, HTTPS e verificação
-python3 scripts/deploy_caprover.py --so-verificar
+python3 scripts/deploy_caprover.py --so-verificar   # --sem-xff pula a prova que bloqueia o seu IP por 5 min
 ```
 
+A verificação prova, sem vínculo: `/healthz` 200, http→https, `/mcp` 401 sem token / com token errado / com o
+token do `/link`, `initialize` e `tools/list` (8) com o token, `whatsapp_status = awaiting_link` e envio desligado,
+`/link` 401/200 e sem QR, `Origin http://` 403, cabeçalho de proxy forjado de fora sobrescrito, XFF forjado não
+muda a chave do limitador (o seu IP leva 429 por 5 min), e os logs do app sem nenhum segredo nem o canário enviado.
+
 O script mexe só no app `whatsapp-mcp`: `instanceCount = 1` (duas instâncias na mesma sessão derrubam uma à outra),
-porta 3000, volume `whatsapp-mcp-data` em `/data`, HTTPS forçado. Ele nunca imprime senha nem token, e o tar do
+porta 3000, volume `whatsapp-mcp-data` em `/data`, HTTPS forçado, nginx próprio do app com o segredo do proxy. Ele nunca imprime senha nem token, e o tar do
 build leva só arquivos versionados.
 
 ## Vincular o WhatsApp
@@ -127,8 +138,8 @@ Não versione o arquivo com o token.
 - **Redeploy:** `python3 scripts/deploy_caprover.py`. A sessão e o banco ficam no volume.
 - **Revincular** (o aparelho foi removido no celular ou o WhatsApp revogou): `whatsapp_status` mostra `logged_out`.
   Abra `/link` e uma janela nova.
-- **Trocar o token:** apague o arquivo em `~/.config/whatsapp-mcp/`, rode `--gerar-tokens` e o deploy. Atualize os
-  clientes MCP.
+- **Trocar um segredo:** apague o arquivo em `~/.config/whatsapp-mcp/`, rode `--gerar-tokens` e o deploy. Se for o
+  `mcp-token`, atualize os clientes MCP.
 - **Trocar de conta do WhatsApp:** apague o volume `whatsapp-mcp-data` no CapRover (perde o histórico guardado) e vincule de novo.
 - **"Reconexão parada"** em `/link`: outro cliente assumiu a sessão ou a conta foi bloqueada. Veja os logs e faça redeploy.
 
@@ -136,7 +147,8 @@ Não versione o arquivo com o token.
 
 ```bash
 npm ci
-npm test          # vitest; sem rede externa (test/setup.ts bloqueia DNS e TCP fora do loopback)
+npm test          # vitest; sem rede externa (test/net-guard.mjs bloqueia DNS e TCP fora do loopback,
+                  # inclusive no processo real que test/process.test.ts sobe a partir de dist/)
 npm run typecheck
 npm run build
 ```

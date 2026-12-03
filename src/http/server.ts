@@ -7,6 +7,8 @@ import { maskJid, safeRoute } from '../log.js'
 import type { LinkState } from '../wa/connection.js'
 import { FailureLimiter, clientIp, csrfToken, presentedSecret, tokenMatches } from './auth.js'
 
+export const PROXY_HEADER = 'x-wa-proxy-auth'
+
 export type LinkView = {
   state: LinkState
   qr: string | null
@@ -24,9 +26,14 @@ export type HttpDeps = {
   token: string
   /** Separate operator secret for /link (HTTP Basic password). MCP clients never get it. */
   linkToken: string
-  /** Expected public host (e.g. whatsapp-mcp.example.com). When set, Host/Origin must match. */
+  /** Expected public host (e.g. whatsapp-mcp.example.com). When set, Host must match and Origin must be https://<host>. */
   publicHost: string | null
-  trustProxy: boolean
+  /**
+   * Proxy mode (production): the app's own nginx adds `X-WA-Proxy-Auth: <secret>` and overwrites
+   * X-Forwarded-For/Proto. Requests without the secret (e.g. another container on the overlay network
+   * talking to the backend directly) are refused before anything else. null = no proxy (local/dev).
+   */
+  proxySecret: string | null
   log: Logger
   link: LinkView
   createMcp: () => McpServer
@@ -117,28 +124,33 @@ export function createHttpServer(deps: HttpDeps): http.Server {
   const limiter = deps.limiter ?? new FailureLimiter()
   const csrf = csrfToken(deps.linkToken)
 
-  /** Behind CapRover, refuse anything that did not arrive over HTTPS (credentials may already be exposed). */
-  const transportOk = (req: IncomingMessage): boolean => {
-    if (!deps.trustProxy) return true
-    const proto = req.headers['x-forwarded-proto']
-    return proto === undefined || proto === 'https'
+  /** In proxy mode the request must carry the proxy secret and must have arrived over HTTPS at nginx. */
+  const proxyCheck = (req: IncomingMessage): 'proxy' | 'https' | null => {
+    if (!deps.proxySecret) return null
+    const h = req.headers[PROXY_HEADER]
+    if (typeof h !== 'string' || !tokenMatches(h, deps.proxySecret)) return 'proxy'
+    if (req.headers['x-forwarded-proto'] !== 'https') return 'https'
+    return null
   }
 
   /** Host must match PUBLIC_HOST when it is configured (DNS-rebinding defence). */
   const hostOk = (req: IncomingMessage): boolean => !deps.publicHost || hostOf(req.headers.host) === deps.publicHost
 
-  /** A browser Origin, when present, must be our own host. */
-  const originOk = (req: IncomingMessage, allowNull: boolean): boolean => {
+  /** The full origin we serve: https://PUBLIC_HOST in production; http://<Host> locally. */
+  const expectedOrigin = (req: IncomingMessage): string | null =>
+    deps.publicHost ? `https://${deps.publicHost}` : req.headers.host ? `http://${req.headers.host.toLowerCase()}` : null
+
+  /** Origin, when present, must equal our full origin (scheme + host + port). `required` for browser form posts. */
+  const originOk = (req: IncomingMessage, required: boolean): boolean => {
     const origin = req.headers.origin
-    if (origin === undefined) return true
-    if (origin === 'null') return allowNull
-    const expected = deps.publicHost ?? hostOf(req.headers.host)
-    return hostOf(origin) === expected
+    if (origin === undefined) return !required
+    return origin.toLowerCase() === expectedOrigin(req)
   }
 
   /** Returns true when authorised; otherwise has already written 401/429. Runs before any body is read. */
   const authorize = (req: IncomingMessage, res: ServerResponse, secretValue: string, basic: boolean): boolean => {
-    const ip = clientIp(req, deps.trustProxy)
+    // X-Forwarded-For is trusted only in proxy mode, where proxyCheck already proved the request came via our nginx.
+    const ip = clientIp(req, !!deps.proxySecret)
     if (limiter.blocked(ip)) {
       send(res, 429, 'too many attempts', undefined, { 'retry-after': '300' })
       return false
@@ -190,7 +202,8 @@ export function createHttpServer(deps: HttpDeps): http.Server {
     }
     if ((path === '/link/open' || path === '/link/pair') && req.method === 'POST') {
       const form = new URLSearchParams(await readBody(req))
-      if (!originOk(req, false) || form.get('csrf') !== csrf) {
+      if (!originOk(req, true) || form.get('csrf') !== csrf) {
+        deps.log.warn({ route: path, reason: form.get('csrf') !== csrf ? 'csrf' : 'origin' }, 'forbidden')
         send(res, 403, 'forbidden')
         return
       }
@@ -226,11 +239,14 @@ export function createHttpServer(deps: HttpDeps): http.Server {
         send(res, 404, 'not found')
         return
       }
-      if (!transportOk(req)) {
-        send(res, 403, 'https required')
+      const proxyFail = proxyCheck(req)
+      if (proxyFail) {
+        deps.log.warn({ route: safeRoute(path), reason: proxyFail }, 'forbidden')
+        send(res, 403, 'forbidden')
         return
       }
-      if (!hostOk(req) || !originOk(req, isLink)) {
+      if (!hostOk(req) || !originOk(req, false)) {
+        deps.log.warn({ route: safeRoute(path), reason: hostOk(req) ? 'origin' : 'host' }, 'forbidden')
         send(res, 403, 'forbidden')
         return
       }

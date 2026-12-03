@@ -62,7 +62,9 @@ export type GroupRow = {
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS lease (id INTEGER PRIMARY KEY CHECK (id = 1), owner TEXT NOT NULL, heartbeat INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS chats (
   jid TEXT PRIMARY KEY,
@@ -501,6 +503,59 @@ export class Store {
   // ---------- send log ----------
   recordSend(target: string, ts: number): void {
     this.run('INSERT INTO send_log(ts, target) VALUES ($ts, $target)', { $ts: ts, $target: target })
+  }
+
+  /**
+   * Quota admission as ONE write transaction (BEGIN IMMEDIATE takes the database write lock first),
+   * so two connections or two processes on the same file can never both pass the same last slot.
+   * Returns null when admitted (the send is recorded), or the limit that refused it.
+   */
+  admitSend(target: string, now: number, limits: { perMinute: number; perHour: number; perDay: number }): 'rate_minute' | 'rate_hour' | 'rate_day' | null {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const count = (since: number) => this.get<{ n: number }>('SELECT COUNT(*) AS n FROM send_log WHERE ts >= $ts', { $ts: since })?.n ?? 0
+      let refused: 'rate_minute' | 'rate_hour' | 'rate_day' | null = null
+      if (count(now - 60) >= limits.perMinute) refused = 'rate_minute'
+      else if (count(now - 3600) >= limits.perHour) refused = 'rate_hour'
+      else if (count(now - 86_400) >= limits.perDay) refused = 'rate_day'
+      if (!refused) this.recordSend(target, now)
+      this.db.exec('COMMIT')
+      return refused
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  // ---------- single-owner lease ----------
+  /** Takes the lease when it is free, ours, or stale. One write transaction. */
+  acquireLease(owner: string, nowMs: number, staleMs: number): boolean {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const cur = this.get<{ owner: string; heartbeat: number }>('SELECT owner, heartbeat FROM lease WHERE id = 1')
+      const free = !cur || cur.owner === owner || cur.heartbeat < nowMs - staleMs
+      if (free) {
+        this.run('INSERT INTO lease(id, owner, heartbeat) VALUES (1, $o, $h) ON CONFLICT(id) DO UPDATE SET owner = $o, heartbeat = $h', { $o: owner, $h: nowMs })
+      }
+      this.db.exec('COMMIT')
+      return free
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  renewLease(owner: string, nowMs: number): boolean {
+    return Number(this.run('UPDATE lease SET heartbeat = $h WHERE id = 1 AND owner = $o', { $o: owner, $h: nowMs }).changes) > 0
+  }
+
+  holdsLease(owner: string, nowMs: number, staleMs: number): boolean {
+    const cur = this.get<{ owner: string; heartbeat: number }>('SELECT owner, heartbeat FROM lease WHERE id = 1')
+    return !!cur && cur.owner === owner && cur.heartbeat >= nowMs - staleMs
+  }
+
+  releaseLease(owner: string): void {
+    this.run('DELETE FROM lease WHERE id = 1 AND owner = $o', { $o: owner })
   }
 
   sendsSince(ts: number): number {
