@@ -26,6 +26,8 @@ export class FakeSocket implements SocketLike {
   loggedOut = false
   sent: { jid: string; text: string }[] = []
   pairingCalls: string[] = []
+  /** The auth creds this socket was created with (set by the test factory), mutated like Baileys does. */
+  creds: Record<string, any> | null = null
   sendImpl: (jid: string, text: string) => Promise<{ key: { id: string } }> = async () => ({ key: { id: `SENT${this.sent.length}` } })
 
   end(): void {
@@ -34,9 +36,23 @@ export class FakeSocket implements SocketLike {
   async logout(): Promise<void> {
     this.loggedOut = true
   }
+  /** Like Baileys 7.0.1 (lib/Socket/socket.js:596-606): writes a PROVISIONAL creds.me before the user confirms. */
   async requestPairingCode(phone: string): Promise<string> {
     this.pairingCalls.push(phone)
+    if (this.creds) {
+      this.creds.pairingCode = 'ABCD1234'
+      this.creds.me = { id: `${phone}@s.whatsapp.net`, name: '~' }
+      this.emit('creds.update', this.creds)
+    }
     return 'ABCD1234'
+  }
+  /** Like Baileys pair-success (configureSuccessfulPairing): the confirmed device identity arrives in creds.account. */
+  pairSuccess(pn = OWNER_PN) {
+    if (this.creds) {
+      this.creds.account = { details: 'c2ludGV0aWNv', accountSignature: 'c2ludGV0aWNv' }
+      this.creds.me = { id: pn.replace('@', ':7@'), name: 'Dono' }
+      this.emit('creds.update', this.creds)
+    }
   }
   async sendMessage(jid: string, content: { text: string }) {
     this.sent.push({ jid, text: content.text })
@@ -64,7 +80,7 @@ export class FakeSocket implements SocketLike {
 export function fakeAuth(registered: boolean) {
   return async (dir: string): Promise<AuthStateLike> => {
     const file = path.join(dir, 'creds.json')
-    let creds: any = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { registered }
+    const creds: any = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { registered }
     return {
       state: { creds, keys: {} },
       saveCreds: async () => {
@@ -73,6 +89,11 @@ export function fakeAuth(registered: boolean) {
     }
   }
 }
+
+/** creds.json of a CONFIRMED session (pair-success happened): me + account. */
+export const CONFIRMED_CREDS = { registered: true, me: { id: OWNER_PN }, account: { details: 'c2ludGV0aWNv', accountSignature: 'c2ludGV0aWNv' } }
+/** creds.json after a pairing code was requested but never confirmed: me without account. */
+export const PROVISIONAL_CREDS = { registered: false, pairingCode: 'ABCD1234', me: { id: OWNER_PN, name: '~' } }
 
 export function tmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wamcp-'))

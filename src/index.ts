@@ -1,4 +1,7 @@
+// FIRST import: silences console/stdout/stderr before any dependency (libsignal dumps session keys) loads.
+import { flushStray, setStraySink } from './quiet.js'
 import { randomUUID } from 'node:crypto'
+import pino from 'pino'
 import makeWASocket, { Browsers, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
 import { Store } from './db.js'
@@ -15,7 +18,9 @@ const LEASE_STALE_MS = 30_000
 const LEASE_BEAT_MS = 10_000
 
 const config = loadConfig()
-const log = createLogger(config.logLevel)
+// Our logger writes to fd 1 directly (sonic-boom), bypassing the silenced process.stdout.write.
+const log = createLogger(config.logLevel, pino.destination({ dest: 1, sync: true }))
+setStraySink((kind, count) => log.warn({ mod: kind, count }, 'stray_output'))
 // Baileys logs carry protocol nodes and message payloads: only a fixed line per warn/error reaches our log.
 const waLog = baileysLogger(log)
 const instanceId = randomUUID()
@@ -23,19 +28,23 @@ const instanceId = randomUUID()
 const store = new Store(config.dbPath)
 let ownsVolume = false
 
+/** Single source of truth for "this process owns the data volume": the socket factory, creds writes and sends use it. */
+const owns = () => ownsVolume && store.holdsLease(instanceId, Date.now(), LEASE_STALE_MS)
+
 const guard = new SendGuard(store, {
   allowSend: config.allowSend,
   allowlist: config.sendAllowlist,
   perMinute: config.sendRatePerMinute,
   perHour: config.sendRatePerHour,
   perDay: config.sendRatePerDay,
-  isOwner: () => ownsVolume && store.holdsLease(instanceId, Date.now(), LEASE_STALE_MS),
+  isOwner: owns,
 })
 
 const conn = new WhatsAppConnection({
   authDir: config.authDir,
   store,
   log,
+  ownsVolume: owns,
   loadAuth: (dir) => useMultiFileAuthState(dir),
   createSocket: (auth) =>
     makeWASocket({
@@ -106,6 +115,7 @@ process.on('unhandledRejection', (err) => log.error({ err: err instanceof Error 
 
 function shutdown(signal: string) {
   log.info({ signal }, 'shutting_down')
+  flushStray()
   conn.stop()
   httpServer.close()
   if (ownsVolume) store.releaseLease(instanceId)

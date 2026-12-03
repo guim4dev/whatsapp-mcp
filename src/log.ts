@@ -26,6 +26,9 @@ export const EVENTS = new Set([
   'whatsapp_closed',
   'whatsapp_start_failed',
   'identity_missing',
+  'pairing_unconfirmed',
+  'provisional_discarded',
+  'not_owner',
   'account_mismatch',
   'creds_save_failed',
   'reconnect_failed',
@@ -40,6 +43,7 @@ export const EVENTS = new Set([
   'send_ok',
   'send_refused',
   'uncaught_exception',
+  'stray_output',
   'unhandled_rejection',
 ])
 
@@ -49,7 +53,7 @@ const ENUMS: Record<string, Set<string>> = {
   action: new Set(['reconnect', 'restart', 'relink', 'stop', 'refuse', 'expired', 'linked', 'stopped']),
   route: new Set(['/healthz', '/mcp', '/link', '/link/open', '/link/pair', 'other']),
   method: new Set(['GET', 'POST', 'DELETE', 'HEAD', 'other']),
-  mod: new Set(['baileys']),
+  mod: new Set(['baileys', 'console', 'stdout', 'stderr', 'warning']),
   signal: new Set(['SIGTERM', 'SIGINT']),
   reason: new Set(['proxy', 'https', 'host', 'origin', 'csrf', 'disabled', 'not_allowlisted', 'rate_minute', 'rate_hour', 'rate_day', 'invalid', 'busy', 'stale', 'lease']),
   event: new Set(['history', 'upsert', 'update', 'delete', 'chats.upsert', 'chats.update', 'chats.delete', 'contacts.upsert', 'contacts.update', 'lid', 'groups.upsert', 'groups.update']),

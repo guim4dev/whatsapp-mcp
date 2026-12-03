@@ -43,15 +43,24 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
   qualquer requisição a `/mcp` e `/link` sem esse segredo: outro container da rede do CapRover que fale direto com
   o app não passa. Só HTTPS (`X-Forwarded-Proto` diferente de `https` → 403). `PUBLIC_HOST` fixa o Host; `Origin`
   diferente de `https://PUBLIC_HOST` → 403. Corpo máximo 1 MB.
-- **Dona única do volume.** Um lease no SQLite garante que só uma instância roda o socket do WhatsApp e envia;
-  numa troca de deploy a nova espera a antiga soltar (ou o lease vencer em 30 s).
+- **Dona única do volume.** Um lease no SQLite garante que só uma instância cria socket, lê, grava ou apaga a
+  sessão, pede código de pareamento e envia. Um único ponto do código cria socket, e ele exige o lease antes e
+  depois de cada espera. Sem o lease, `/link/open` e `/link/pair` respondem 409. Numa troca de deploy a nova
+  instância espera a antiga soltar (ou o lease vencer em 30 s).
 - **Vínculo sob janela explícita.** Sem sessão salva, o servidor não conecta e não existe QR. Em `/link`, o botão
   "Abrir janela de vínculo" abre 10 minutos com QR e código de pareamento (1 código por minuto, até 3 por janela).
   A janela fecha sozinha. Um logout nunca reabre a janela sozinho.
+- **Vínculo provisório não é sessão.** Ao pedir um código, o Baileys grava o número antes da confirmação no
+  celular. Só o `pair-success` (identidade do aparelho assinada) torna a sessão confirmada. Se a janela vence,
+  ou o processo reinicia, sem confirmação, o servidor fecha o socket e apaga esses dados provisórios.
 - **Conta fixada.** A primeira conta vinculada fica gravada no banco. Se outra conta for vinculada, o servidor a
   desconecta, apaga a sessão e não grava nada dela.
 - **Logs** só com código de evento e campos permitidos: sem corpo de mensagem, nome, número (nem parcial),
   JID, QR, código de pareamento, cabeçalho ou token. O log do Baileys vira só uma linha com o tipo do erro.
+- **Saída do processo fechada.** Dependências escrevem direto no console (o libsignal imprime a sessão inteira,
+  com chaves, ao girar sessão). No boot, antes de qualquer dependência, `src/quiet.ts` troca todo `console.*`,
+  `process.stdout.write`, `process.stderr.write` e o aviso padrão do Node por um contador. Só o nosso logger
+  escreve (direto no descritor 1). O log mostra `stray_output` com o tipo e a contagem, nunca o conteúdo.
 - **Arquivos:** processo com `umask 077`; sessão em `/data/auth` (700), banco 600; usuário não root na imagem.
 
 ### Envio

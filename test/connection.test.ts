@@ -1,28 +1,32 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { Disconnect, LINK_WINDOW_MS, WhatsAppConnection, backoffMs, classifyDisconnect } from '../src/wa/connection.js'
-import { FakeSocket, OWNER_PN, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
+import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
+import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean } = {}) {
   const dir = tmpDir()
   const authDir = path.join(dir, 'auth')
   const store = memStore()
   const sockets: FakeSocket[] = []
   const timers: { fn: () => void; ms: number }[] = []
   let now = 1_700_000_000_000
-  if (opts.registered) {
+  const creds = opts.creds ?? (opts.registered ? CONFIRMED_CREDS : null)
+  if (creds) {
     fs.mkdirSync(authDir, { recursive: true })
-    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify({ registered: true, me: { id: OWNER_PN } }))
+    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify(creds))
   }
-  const { log } = captureLogger()
+  const owner = { value: opts.owner ?? true }
+  const { log, lines } = captureLogger()
   const conn = new WhatsAppConnection({
     authDir,
     store,
     log,
+    ownsVolume: () => owner.value,
     loadAuth: fakeAuth(false),
-    createSocket: () => {
+    createSocket: (auth) => {
       const s = new FakeSocket()
+      s.creds = auth.creds
       sockets.push(s)
       return s
     },
@@ -37,7 +41,12 @@ function setup(opts: { registered?: boolean } = {}) {
     },
     now: () => now,
   })
-  return { conn, store, sockets, timers, authDir, tick: (ms: number) => (now += ms), last: () => sockets[sockets.length - 1]! }
+  const credsOnDisk = () => {
+    const f = path.join(authDir, 'creds.json')
+    return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null
+  }
+  const windowTimer = () => timers.find((x) => x.ms === LINK_WINDOW_MS)!
+  return { conn, store, sockets, timers, authDir, owner, lines, credsOnDisk, windowTimer, tick: (ms: number) => (now += ms), last: () => sockets[sockets.length - 1]! }
 }
 
 const flush = () => new Promise((r) => setImmediate(r))
@@ -154,6 +163,7 @@ describe('WhatsAppConnection', () => {
     await t.conn.start()
     await t.conn.openLinkWindow()
     const s = t.last()
+    s.pairSuccess(STRANGER_PN)
     s.open(STRANGER_PN)
     expect(t.conn.state).toBe('logged_out')
     expect(t.conn.refused).toBe('account_mismatch')
@@ -185,6 +195,7 @@ describe('identity gating and generations (review r2 reproductions)', () => {
     s.emit('messaging-history.set', { chats: [{ id: STRANGER_PN }], contacts: [{ id: STRANGER_PN, name: 'Estranho' }], messages: [{ key: { remoteJid: STRANGER_PN, id: 'H1' }, message: { conversation: 'historico alheio' }, messageTimestamp: 1 }] })
     s.emit('messages.upsert', { messages: [{ key: { remoteJid: STRANGER_PN, id: 'U1' }, message: { conversation: 'alheia' }, messageTimestamp: 2 }] })
     expect(t.store.counts()).toMatchObject({ messages: 0, chats: 0, contacts: 0 })
+    s.pairSuccess(STRANGER_PN)
     s.open(STRANGER_PN)
     expect(t.conn.refused).toBe('account_mismatch')
     expect(t.store.counts()).toMatchObject({ messages: 0, chats: 0, contacts: 0 })
@@ -249,5 +260,164 @@ describe('identity gating and generations (review r2 reproductions)', () => {
     t.last().open()
     expect(t.conn.stillBound(b1)).toBe(false)
     expect(t.conn.binding()!.generation).toBeGreaterThan(b1.generation)
+  })
+})
+
+describe('link states (r3856 ALTA 1): provisional creds are never a session', () => {
+  it('sessionStatus: none / provisional / confirmed', () => {
+    expect(sessionStatus(null)).toBe('none')
+    expect(sessionStatus({ registered: false })).toBe('none')
+    expect(sessionStatus(PROVISIONAL_CREDS)).toBe('provisional')
+    expect(sessionStatus({ registered: true, me: { id: OWNER_PN } })).toBe('provisional') // registered without account: link code accepted, pair-success missing
+    expect(sessionStatus(CONFIRMED_CREDS)).toBe('confirmed')
+  })
+
+  it('[aguardando codigo x timer] code requested, window expires: socket ends, provisional creds wiped, late open of the old generation pins nothing', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    expect(sessionStatus(t.credsOnDisk())).toBe('provisional') // Baileys wrote creds.me and we saved it
+    t.tick(LINK_WINDOW_MS)
+    t.windowTimer().fn()
+    expect(s.ended).toBe(true)
+    expect(t.credsOnDisk()).toBeNull()
+    s.open() // Sol's reproduction: open arrives on the old generation after the deadline
+    expect(t.conn.state).toBe('awaiting_link')
+    expect(t.store.getMeta('account_pn')).toBeNull()
+    expect(t.conn.socket).toBeNull()
+  })
+
+  it('[provisorio x creds.update de geracao velha] creds of the expired socket are not written back', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    t.tick(LINK_WINDOW_MS)
+    t.windowTimer().fn()
+    s.pairSuccess() // late pair-success on the dead socket
+    await flush()
+    expect(t.credsOnDisk()).toBeNull()
+  })
+
+  it('[provisorio x restart] boot with provisional creds on disk: no socket, creds wiped, awaiting_link', async () => {
+    const t = setup({ creds: PROVISIONAL_CREDS })
+    await t.conn.start()
+    expect(t.sockets).toHaveLength(0)
+    expect(t.conn.state).toBe('awaiting_link')
+    expect(t.credsOnDisk()).toBeNull()
+    expect(t.lines.some((l) => l.includes('"provisional_discarded"'))).toBe(true)
+  })
+
+  it('[provisorio x connection.open] open on the live generation without pair-success is refused', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    s.open()
+    expect(t.conn.state).not.toBe('open')
+    expect(t.store.getMeta('account_pn')).toBeNull()
+    expect(s.ended).toBe(true)
+  })
+
+  it('[provisorio x abrir janela] a provisional session does not block a new window and is wiped by it', async () => {
+    const t = setup({ creds: PROVISIONAL_CREDS })
+    await t.conn.openLinkWindow()
+    expect(t.credsOnDisk()?.me).toBeUndefined()
+    expect(t.sockets).toHaveLength(1)
+  })
+
+  it('[aguardando codigo x pair-success + 515] pairing confirmed inside the window: restart, open, pin, window closed', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    await t.conn.requestPairingCode('5500000000001')
+    t.last().pairSuccess()
+    await flush()
+    expect(sessionStatus(t.credsOnDisk())).toBe('confirmed')
+    t.last().close(Disconnect.restartRequired)
+    t.timers.find((x) => x.ms === 0)!.fn()
+    await flush()
+    t.last().open()
+    expect(t.conn.state).toBe('open')
+    expect(t.store.getMeta('account_pn')).toBe(OWNER_PN)
+    expect(t.conn.linkWindowOpen).toBe(false)
+  })
+
+  it('[confirmado x timer] a confirmed pairing is kept when the window timer fires before open', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const s = t.last()
+    s.pairSuccess()
+    await flush()
+    t.tick(LINK_WINDOW_MS)
+    t.windowTimer().fn()
+    expect(s.ended).toBe(false)
+    expect(sessionStatus(t.credsOnDisk())).toBe('confirmed')
+    s.open()
+    expect(t.conn.state).toBe('open')
+  })
+
+  it('[expirado x restart] boot after expiry with no creds: nothing connects', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    await t.conn.requestPairingCode('5500000000001')
+    t.tick(LINK_WINDOW_MS)
+    t.windowTimer().fn()
+    const t2 = setup()
+    await t2.conn.start()
+    expect(t2.sockets).toHaveLength(0)
+  })
+})
+
+describe('volume ownership (r3856 ALTA 2): no lease, no socket', () => {
+  it('without the lease: start, openLinkWindow and requestPairingCode create no socket', async () => {
+    const t = setup({ registered: true, owner: false })
+    await t.conn.start()
+    expect(t.sockets).toHaveLength(0)
+    await expect(t.conn.openLinkWindow()).rejects.toBeInstanceOf(NotOwnerError)
+    expect(t.conn.linkWindowOpen).toBe(false)
+    await expect(t.conn.requestPairingCode('5500000000001')).rejects.toBeInstanceOf(NotOwnerError)
+    expect(t.sockets).toHaveLength(0)
+  })
+
+  it('lease lost while connected: reconnect creates no socket and creds are not saved', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    const s = t.last()
+    s.open()
+    t.owner.value = false
+    const before = fs.readFileSync(path.join(t.authDir, 'creds.json'), 'utf8')
+    s.creds!.me = { id: STRANGER_PN }
+    s.emit('creds.update', s.creds)
+    await flush()
+    expect(fs.readFileSync(path.join(t.authDir, 'creds.json'), 'utf8')).toBe(before)
+    s.close(Disconnect.connectionLost)
+    for (const x of [...t.timers]) x.fn()
+    await flush()
+    expect(t.sockets).toHaveLength(1)
+  })
+
+  it('lease lost between loadAuth and createSocket: the socket factory refuses', async () => {
+    const t = setup({ registered: true })
+    const orig = (t.conn as any).deps.loadAuth
+    ;(t.conn as any).deps.loadAuth = async (d: string) => {
+      const a = await orig(d)
+      t.owner.value = false
+      return a
+    }
+    await t.conn.start().catch(() => {})
+    expect(t.sockets).toHaveLength(0)
+  })
+
+  it('without the lease the session files are never wiped', async () => {
+    const t = setup({ creds: PROVISIONAL_CREDS, owner: false })
+    await t.conn.start()
+    expect(t.credsOnDisk()).not.toBeNull()
   })
 })

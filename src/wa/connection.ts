@@ -5,6 +5,22 @@ import { Ingestor, normalizeJid } from './ingest.js'
 import type { Store } from '../db.js'
 
 export type LinkState = 'awaiting_link' | 'connecting' | 'open' | 'logged_out'
+/**
+ * What the saved creds mean (Baileys 7.0.1):
+ * - none: nothing paired.
+ * - provisional: requestPairingCode wrote creds.me (socket.js:596-606) or the link code was accepted
+ *   (registered=true), but pair-success never delivered the signed device identity (creds.account).
+ *   Never a session: it is wiped when its window ends, at boot, and when a new window opens.
+ * - confirmed: pair-success happened (configureSuccessfulPairing sets creds.account and creds.me).
+ */
+export type SessionStatus = 'none' | 'provisional' | 'confirmed'
+
+export function sessionStatus(creds: { me?: { id?: string } | null; account?: unknown; registered?: boolean; pairingCode?: string } | null | undefined): SessionStatus {
+  if (!creds) return 'none'
+  if (creds.account && creds.me?.id) return 'confirmed'
+  if (creds.me?.id || creds.registered || creds.pairingCode) return 'provisional'
+  return 'none'
+}
 export type DisconnectAction = 'reconnect' | 'restart' | 'relink' | 'stop'
 
 /** Baileys DisconnectReason codes (copied so this module stays testable without the library). */
@@ -71,6 +87,8 @@ export type ConnectionDeps = {
   log: Logger
   createSocket: (auth: AuthStateLike['state']) => SocketLike | Promise<SocketLike>
   loadAuth: (dir: string) => Promise<AuthStateLike>
+  /** True while this process holds the data-volume lease. Required for every socket, creds write and wipe. */
+  ownsVolume: () => boolean
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (t: unknown) => void
   now?: () => number
@@ -82,6 +100,12 @@ export const PAIRING_MAX_PER_WINDOW = 3
 export const MAX_BUFFERED_EVENTS = 10_000
 
 export class LinkError extends Error {}
+/** This instance does not hold the data-volume lease: it must not touch the WhatsApp session. */
+export class NotOwnerError extends LinkError {
+  constructor() {
+    super('this instance does not own the data volume (another instance is running); try again in a minute')
+  }
+}
 
 /** The verified, live link: what an operation must still match when it completes. */
 export type Binding = { generation: number; accountPn: string }
@@ -113,6 +137,8 @@ export class WhatsAppConnection {
   private timer: unknown = null
   private windowTimer: unknown = null
   private buffer: { event: string; arg: unknown; fn: (a: unknown) => void }[] = []
+  /** Creds of the current socket (in memory; Baileys mutates them). */
+  private creds: AuthStateLike['state']['creds'] | null = null
   private readonly ingestor: Ingestor
 
   constructor(private readonly deps: ConnectionDeps) {
@@ -153,22 +179,40 @@ export class WhatsAppConnection {
     return this.linkWindowUntil !== null && this.linkWindowUntil > this.now()
   }
 
-  private hasSession(): boolean {
+  private savedStatus(): SessionStatus {
     const f = path.join(this.deps.authDir, 'creds.json')
-    if (!fs.existsSync(f)) return false
+    if (!fs.existsSync(f)) return 'none'
     try {
-      const c = JSON.parse(fs.readFileSync(f, 'utf8'))
-      return !!(c.registered || c.me?.id)
+      return sessionStatus(JSON.parse(fs.readFileSync(f, 'utf8')))
     } catch {
-      return false
+      return 'provisional' // unreadable creds are not a session
     }
   }
 
-  /** Boot: connects only when a session already exists. */
+  /** Only a CONFIRMED pairing is a session. */
+  private hasSession(): boolean {
+    return this.savedStatus() === 'confirmed'
+  }
+
+  /** Wipes creds that never became a session. Owner only. */
+  private discardProvisional(): void {
+    if (this.savedStatus() === 'provisional' && this.deps.ownsVolume()) {
+      this.wipeAuth()
+      this.deps.log.info({ action: 'expired' }, 'provisional_discarded')
+    }
+  }
+
+  /** Boot: connects only when a CONFIRMED session exists and this instance owns the volume. */
   async start(): Promise<void> {
     this.stopped = false
+    if (!this.deps.ownsVolume()) {
+      this.deps.log.info({ state: this.state }, 'lease_waiting')
+      return
+    }
     fs.mkdirSync(this.deps.authDir, { recursive: true, mode: 0o700 })
     fs.chmodSync(this.deps.authDir, 0o700)
+    // A restart ends any window: provisional creds left by it are not a session.
+    if (!this.linkWindowOpen) this.discardProvisional()
     if (!this.hasSession() && !this.linkWindowOpen) {
       if (this.state !== 'logged_out') this.state = 'awaiting_link'
       this.deps.log.info({ state: this.state }, 'waiting_for_link_window')
@@ -186,26 +230,42 @@ export class WhatsAppConnection {
     return this.connecting
   }
 
-  private async doConnect(): Promise<void> {
-    const gen = ++this.generation
-    this.buffer = []
+  /**
+   * THE ONLY place that loads the auth state or creates a socket. Ownership of the volume is checked before
+   * loading, before creating and after creating (the lease can be lost across each await).
+   * test/ownership-paths.test.ts fails if loadAuth/createSocket/saveCreds/wipe appear anywhere else.
+   */
+  private async openSocket(gen: number): Promise<{ sock: SocketLike; auth: AuthStateLike } | null> {
+    const current = () => gen === this.generation && !this.stopped && this.deps.ownsVolume()
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
     const auth = await this.deps.loadAuth(this.deps.authDir)
-    if (gen !== this.generation || this.stopped) return
-    const registered = !!(auth.state.creds.registered || auth.state.creds.me?.id)
-    if (registered) this.state = 'connecting'
+    if (!current()) return null
     const sock = await this.deps.createSocket(auth.state)
-    if (gen !== this.generation || this.stopped) {
+    if (!current()) {
       try {
         sock.end(undefined)
       } catch {
         /* ignore */
       }
-      return
+      return null
     }
+    return { sock, auth }
+  }
+
+  private async doConnect(): Promise<void> {
+    const gen = ++this.generation
+    this.buffer = []
+    const opened = await this.openSocket(gen)
+    if (!opened) return
+    const { sock, auth } = opened
+    if (sessionStatus(auth.state.creds) === 'confirmed') this.state = 'connecting'
     this.sock = sock
+    this.creds = auth.state.creds
     const live = () => sock === this.sock && gen === this.generation
     sock.ev.on('creds.update', () => {
-      if (!live() || this.refused) return // never write creds of a dead or refused socket
+      // Never write creds of a dead, refused or foreign-owned socket, nor provisional creds outside a window.
+      if (!live() || this.refused || !this.deps.ownsVolume()) return
+      if (sessionStatus(auth.state.creds) !== 'confirmed' && !this.linkWindowOpen) return
       auth.saveCreds().catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
     })
     sock.ev.on('connection.update', (u: any) => {
@@ -229,9 +289,12 @@ export class WhatsAppConnection {
 
   /** Opens a link window: starts a socket so WhatsApp hands us a QR / accepts a pairing code. */
   async openLinkWindow(): Promise<void> {
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
     if (this.state === 'open') throw new LinkError('already linked')
     if (this.linkWindowOpen) throw new LinkError('a link window is already open')
     if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
+    // Leftovers of an older window are not a session: start the new window from nothing.
+    if (!this.sock) this.discardProvisional()
     this.refused = null
     this.windowGeneration++
     this.linkWindowUntil = this.now() + LINK_WINDOW_MS
@@ -253,15 +316,20 @@ export class WhatsAppConnection {
     this.pairingRequests = []
     this.qr = null
     this.deps.log.info({ action: reason }, 'link_window_closed')
-    if (reason === 'expired' && this.state !== 'open' && !this.hasSession()) {
+    // Expiry without a confirmed pairing invalidates every pending link: socket, generation and provisional creds.
+    const confirmed = this.hasSession() || sessionStatus(this.creds) === 'confirmed'
+    if (reason === 'expired' && this.state !== 'open' && !confirmed) {
       this.generation++ // invalidates the window socket and anything in flight on it
       this.dropSocket()
+      this.discardProvisional()
+      if (this.state !== 'logged_out') this.state = 'awaiting_link'
     }
   }
 
   private dropSocket(): void {
     const s = this.sock
     this.sock = null
+    this.creds = null
     this.buffer = []
     try {
       s?.end(undefined)
@@ -291,10 +359,11 @@ export class WhatsAppConnection {
     }
   }
 
-  private refuse(sock: SocketLike, evt: 'account_mismatch' | 'identity_missing'): void {
+  private refuse(sock: SocketLike, evt: 'account_mismatch' | 'identity_missing' | 'pairing_unconfirmed'): void {
     this.buffer = [] // events of an unverified identity are discarded unseen
     this.generation++
     this.sock = null
+    this.creds = null
     this.qr = null
     this.deps.log.warn({ action: 'refuse' }, evt)
     if (this.linkWindowUntil) this.closeLinkWindow('stopped')
@@ -319,11 +388,19 @@ export class WhatsAppConnection {
       }
       this.state = 'connecting'
       if (this.hasSession()) this.schedule(backoffMs(this.attempt++))
-      else this.state = 'awaiting_link'
+      else {
+        this.discardProvisional()
+        this.state = 'awaiting_link'
+      }
     }
   }
 
   private onOpen(sock: SocketLike, gen: number): void {
+    // An open without a confirmed pairing (no creds.account) is not a link: refuse before pinning anything.
+    if (sessionStatus(this.creds) !== 'confirmed') {
+      this.refuse(sock, 'pairing_unconfirmed')
+      return
+    }
     const pn = normalizeJid(sock.user?.id)
     const lid = normalizeJid(sock.user?.lid)
     if (!pn || !pn.endsWith('@s.whatsapp.net')) {
@@ -373,6 +450,7 @@ export class WhatsAppConnection {
     this.lastDisconnect = { code: code ?? null, action, at: this.now() }
     this.generation++
     this.sock = null
+    this.creds = null
     this.qr = null
     this.buffer = []
     this.deps.log.warn({ code: code ?? null, action }, 'whatsapp_closed')
@@ -389,8 +467,9 @@ export class WhatsAppConnection {
       if (this.linkWindowUntil) this.closeLinkWindow('stopped')
       return // no automatic new window: the owner opens one at /link
     }
-    // Without a session and without an open window there is nothing to reconnect to.
-    if (!this.hasSession() && !this.linkWindowOpen && action !== 'restart') {
+    // Without a confirmed session and without an open window there is nothing to reconnect to (not even on 515).
+    if (!this.hasSession() && !this.linkWindowOpen) {
+      this.discardProvisional()
       this.state = 'awaiting_link'
       return
     }
@@ -405,6 +484,7 @@ export class WhatsAppConnection {
       if (this.stopped || this.sock) return
       this.connect().catch((err) => {
         this.deps.log.error({ err }, 'reconnect_failed')
+        if (err instanceof NotOwnerError) return // lease lost: index.ts exits; never retry without the lease
         this.schedule(backoffMs(this.attempt++))
       })
     }, ms)
@@ -412,12 +492,14 @@ export class WhatsAppConnection {
 
   /** Removes the session files. Only when WhatsApp says the device was logged out, or a foreign account linked. */
   private wipeAuth(): void {
+    if (!this.deps.ownsVolume()) return
     const dir = this.deps.authDir
     if (!fs.existsSync(dir)) return
     for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
   }
 
   async requestPairingCode(phone: string): Promise<string> {
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
     if (!this.linkWindowOpen) throw new LinkError('open a link window first')
     if (this.state === 'open') throw new LinkError('already linked')
     const digits = phone.replace(/\D/g, '')
@@ -434,7 +516,7 @@ export class WhatsAppConnection {
     this.qr = null // one active method at a time: the QR is dropped once a code is requested
     const code = await sock.requestPairingCode(digits)
     // The window may have expired or the socket changed while we waited: the code is then worthless.
-    if (gen !== this.generation || wg !== this.windowGeneration || sock !== this.sock || !this.linkWindowOpen) {
+    if (gen !== this.generation || wg !== this.windowGeneration || sock !== this.sock || !this.linkWindowOpen || !this.deps.ownsVolume()) {
       throw new LinkError('the link window closed; open a new one')
     }
     return code

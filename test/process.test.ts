@@ -4,6 +4,8 @@ import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
+import { csrfToken } from '../src/http/auth.js'
 import { LINK_TOKEN, MCP_TOKEN, tmpDir } from './fakes.js'
 
 /**
@@ -31,9 +33,9 @@ function freePort(): Promise<number> {
   })
 }
 
-function req(method: string, p: string, headers: Record<string, string>, body?: string): Promise<{ status: number; text: string }> {
+function req(method: string, p: string, headers: Record<string, string>, body?: string, onPort = port): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
-    const r = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => {
+    const r = http.request({ host: '127.0.0.1', port: onPort, path: p, method, headers }, (res) => {
       let t = ''
       res.on('data', (c) => (t += c))
       res.on('end', () => resolve({ status: res.statusCode ?? 0, text: t }))
@@ -45,6 +47,54 @@ function req(method: string, p: string, headers: Record<string, string>, body?: 
 
 const viaProxy = (extra: Record<string, string> = {}) => ({ host: HOST, 'x-wa-proxy-auth': PROXY, 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.9', ...extra })
 const J = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+
+type Proc = { child: ChildProcess; port: number; out: () => string; stop: () => Promise<void> }
+const extra: Proc[] = []
+
+/** Starts dist/index.js as a real process with the network guard (and optional extra preloads). */
+async function spawnServer(dir: string, preloads: string[] = [], env: Record<string, string> = {}, waitFor = '"listening"'): Promise<Proc> {
+  const p = await freePort()
+  let text = ''
+  const c = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', path.join(ROOT, 'test/net-guard.mjs'), ...preloads.flatMap((x) => ['--import', path.join(ROOT, x)]), path.join(ROOT, 'dist/index.js')], {
+    cwd: ROOT,
+    env: { PATH: process.env.PATH, MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: PROXY, PUBLIC_HOST: HOST, DATA_DIR: dir, PORT: String(p), TRUST_PROXY: 'true', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  c.stdout!.on('data', (x) => (text += x))
+  c.stderr!.on('data', (x) => (text += x))
+  for (let i = 0; i < 200 && !text.includes(waitFor); i++) await new Promise((r) => setTimeout(r, 50))
+  const proc: Proc = {
+    child: c,
+    port: p,
+    out: () => text,
+    stop: async () => {
+      if (c.exitCode === null && c.signalCode === null) {
+        c.kill('SIGTERM')
+        await new Promise((r) => c.once('exit', r))
+      }
+    },
+  }
+  extra.push(proc)
+  return proc
+}
+
+async function until(cond: () => boolean, ms = 15_000) {
+  for (let t = 0; t < ms && !cond(); t += 50) await new Promise((r) => setTimeout(r, 50))
+  return cond()
+}
+
+/** Patterns of key material: libsignal object dumps, field names, hex (plain or Node <Buffer> spaced) and base64 of 32+ bytes. */
+const KEY_PATTERNS: [string, RegExp][] = [
+  ['field rootKey', /rootKey/i],
+  ['field privKey', /privKey/i],
+  ['SessionEntry dump', /SessionEntry|currentRatchet|ephemeralKeyPair|indexInfo|_chains/],
+  ['libsignal message', /Closing session|Opening session|Session already|Removing old closed session/],
+  ['Node Buffer dump', /<Buffer/],
+  ['hex >= 32 bytes', /[0-9a-f]{64}/i],
+  ['spaced hex >= 16 bytes', /(?:[0-9a-f]{2} ){15}[0-9a-f]{2}/i],
+  ['base64 >= 32 bytes', /[A-Za-z0-9+/]{43}=?/],
+]
+const ALLOWED_KEYS = ['level', 'time', 'evt', 'state', 'action', 'code', 'status', 'route', 'reason', 'port', 'count', 'sendEnabled', 'errType', 'mod', 'signal', 'method', 'event']
 
 beforeAll(async () => {
   execFileSync(path.join(ROOT, 'node_modules/.bin/tsc'), ['-p', 'tsconfig.build.json'], { cwd: ROOT })
@@ -60,6 +110,7 @@ beforeAll(async () => {
 }, 60_000)
 
 afterAll(async () => {
+  for (const p of extra) await p.stop()
   if (child.exitCode === null) {
     child.kill('SIGTERM')
     await new Promise((r) => child.once('exit', r))
@@ -121,3 +172,54 @@ describe('built server as a process', () => {
     expect(mode('auth')).toBe('700')
   })
 })
+
+describe('process output (r3856 ALTA 3): no key material on stdout/stderr', () => {
+  it('a synthetic libsignal session rotating inside the real server never reaches the output', async () => {
+    const dir = tmpDir()
+    const doneFile = path.join(dir, 'rotation.done')
+    const p = await spawnServer(dir, ['test/signal-rotation.mjs'], { ROTATION_DONE_FILE: doneFile })
+    expect(await until(() => fs.existsSync(doneFile))).toBe(true) // the rotation really ran (open, close, prune)
+    await until(() => p.out().includes('"stray_output"'), 3_000)
+    await p.stop()
+    const out = p.out()
+    expect(out).toContain('"shutting_down"')
+    // the interception happened and was counted, without content
+    const stray = out.trim().split('\n').map((l) => JSON.parse(l)).filter((o) => o.evt === 'stray_output')
+    for (const kind of ['console', 'stdout', 'stderr', 'warning']) expect(stray.some((o) => o.mod === kind && o.count > 0), kind).toBe(true)
+    // closeSession x2, openSession x2, prune, plus 6 direct console calls: every one was counted
+    expect(stray.filter((o) => o.mod === 'console').reduce((n, o) => n + o.count, 0)).toBeGreaterThanOrEqual(11)
+    for (const [name, re] of KEY_PATTERNS) expect(re.test(out), `${name}: ${re}`).toBe(false)
+    for (const line of out.trim().split('\n')) {
+      const o = JSON.parse(line) // nothing but our structured lines
+      expect(Object.keys(o).every((k) => ALLOWED_KEYS.includes(k)), line).toBe(true)
+    }
+  }, 40_000)
+})
+
+describe('deploy hand-over (r3856 ALTA 2): two instances on the same volume', () => {
+  it('the instance without the lease opens no socket and answers 409 to /link/open; it takes over after the owner stops', async () => {
+    const dir = tmpDir()
+    const a = await spawnServer(dir, [], {}, '"lease_acquired"')
+    expect(a.out()).toContain('"lease_acquired"')
+    const b = await spawnServer(dir, [], {}, '"lease_waiting"')
+    expect(b.out()).toContain('"lease_waiting"')
+    expect(b.out()).not.toContain('"lease_acquired"')
+    const form = { ...viaProxy({ authorization: `Basic ${Buffer.from(`u:${LINK_TOKEN}`).toString('base64')}`, origin: `https://${HOST}`, 'content-type': 'application/x-www-form-urlencoded' }) }
+    const csrf = csrfToken(LINK_TOKEN)
+    const open = await req('POST', '/link/open', form, `csrf=${csrf}`, b.port)
+    expect(open.status).toBe(409)
+    expect(open.text).not.toContain('<svg')
+    expect(b.out()).toContain('"not_owner"')
+    expect(b.out()).not.toContain('"link_window_opened"')
+    // the lease row still names instance A
+    const db = new DatabaseSync(path.join(dir, 'whatsapp.db'))
+    const owner1 = (db.prepare('SELECT owner FROM lease WHERE id = 1').get() as { owner: string }).owner
+    await a.stop()
+    expect(await until(() => b.out().includes('"lease_acquired"'), 20_000)).toBe(true)
+    const owner2 = (db.prepare('SELECT owner FROM lease WHERE id = 1').get() as { owner: string }).owner
+    db.close()
+    expect(owner2).not.toBe(owner1)
+    await b.stop()
+  }, 40_000)
+})
+

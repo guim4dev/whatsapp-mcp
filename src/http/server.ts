@@ -4,7 +4,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import QRCode from 'qrcode'
 import type { Logger } from 'pino'
 import { maskJid, safeRoute } from '../log.js'
-import type { LinkState } from '../wa/connection.js'
+import { NotOwnerError, type LinkState } from '../wa/connection.js'
 import { FailureLimiter, clientIp, csrfToken, presentedSecret, tokenMatches } from './auth.js'
 
 export const PROXY_HEADER = 'x-wa-proxy-auth'
@@ -208,6 +208,7 @@ export function createHttpServer(deps: HttpDeps): http.Server {
         return
       }
       let notice = ''
+      let status = 200
       try {
         if (path === '/link/open') {
           await deps.link.openLinkWindow()
@@ -218,9 +219,14 @@ export function createHttpServer(deps: HttpDeps): http.Server {
           notice = `<p>Código de pareamento: <code>${esc(code)}</code></p><p>WhatsApp &gt; Aparelhos conectados &gt; Conectar um aparelho &gt; <b>Conectar com número de telefone</b>. Vale só nesta janela.</p>`
         }
       } catch (err) {
+        if (err instanceof NotOwnerError) {
+          // Another instance owns the volume (deploy hand-over): no socket, no window, no 200.
+          deps.log.warn({ route: path }, 'not_owner')
+          status = 409
+        }
         notice = `<p class="warn">Não foi possível: ${esc((err as Error).message)}</p>`
       }
-      send(res, 200, await linkPage(deps.link, csrf, notice), 'text/html; charset=utf-8', htmlHeaders)
+      send(res, status, await linkPage(deps.link, csrf, notice), 'text/html; charset=utf-8', htmlHeaders)
       return
     }
     send(res, 404, 'not found')

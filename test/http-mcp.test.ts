@@ -19,7 +19,7 @@ afterEach(() => {
 
 export const PROXY_SECRET = 'test-proxy-secret-aaaabbbbccccddddeeeeffff00001111'
 
-async function boot(opts: { allowSend?: boolean; publicHost?: string | null; limiter?: FailureLimiter; proxy?: boolean } = {}) {
+async function boot(opts: { allowSend?: boolean; publicHost?: string | null; limiter?: FailureLimiter; proxy?: boolean; owner?: boolean } = {}) {
   const store = memStore()
   const { log, lines } = captureLogger()
   const sockets: FakeSocket[] = []
@@ -27,9 +27,11 @@ async function boot(opts: { allowSend?: boolean; publicHost?: string | null; lim
     authDir: path.join(tmpDir(), 'auth'),
     store,
     log,
+    ownsVolume: () => opts.owner ?? true,
     loadAuth: fakeAuth(false),
-    createSocket: () => {
+    createSocket: (auth) => {
       const s = new FakeSocket()
+      s.creds = auth.creds
       sockets.push(s)
       return s
     },
@@ -70,6 +72,7 @@ const basic = (secret: string) => `Basic ${Buffer.from(`guima:${secret}`).toStri
 async function linkOpen(c: Awaited<ReturnType<typeof boot>>) {
   c.sockets.length = 0
   await c.conn.openLinkWindow()
+  c.sockets[0]!.pairSuccess()
   c.sockets[0]!.open()
   new Ingestor(c.store).onMessages([
     msg(ALICE_PN, 'A1', 'Reunião sintética amanhã', 1_764_780_000, { pushName: 'Alice' }),
@@ -280,11 +283,28 @@ describe('/link', () => {
     expect(page).toContain('<svg')
     const pair = await fetch(`${b.base}/link/pair`, { method: 'POST', headers: { ...auth, origin: b.base }, body: `csrf=${csrf}&phone=5500000000001` })
     expect(await pair.text()).toContain('ABCD1234')
+    b.sockets[0]!.pairSuccess()
     b.sockets[0]!.open()
     const after = await (await fetch(`${b.base}/link`, { headers: { authorization: basic(LINK_TOKEN) } })).text()
     expect(after).toContain('Conectado como')
     expect(after).not.toContain('<svg')
     expect(after).not.toContain('5500000000001')
+  })
+})
+
+describe('volume ownership over HTTP (r3856 ALTA 2)', () => {
+  it('without the lease /link/open and /link/pair answer 409 and create no socket', async () => {
+    const b = await boot({ owner: false })
+    const form = { authorization: basic(LINK_TOKEN), 'content-type': 'application/x-www-form-urlencoded', origin: b.base }
+    const csrf = csrfToken(LINK_TOKEN)
+    const open = await fetch(`${b.base}/link/open`, { method: 'POST', headers: form, body: `csrf=${csrf}` })
+    expect(open.status).toBe(409)
+    expect(await open.text()).not.toContain('<svg')
+    const pair = await fetch(`${b.base}/link/pair`, { method: 'POST', headers: form, body: `csrf=${csrf}&phone=5500000000001` })
+    expect(pair.status).toBe(409)
+    expect(b.sockets).toHaveLength(0)
+    expect(b.conn.linkWindowOpen).toBe(false)
+    expect(b.lines.some((l) => l.includes('"not_owner"'))).toBe(true)
   })
 })
 
@@ -298,6 +318,7 @@ describe('log redaction over a full flow', () => {
     await fetch(`${b.base}/link/open`, { method: 'POST', headers: form, body: `csrf=${csrf}` })
     b.sockets[0]!.emit('connection.update', { qr: 'QR-SENTINELA-77' })
     await fetch(`${b.base}/link/pair`, { method: 'POST', headers: form, body: `csrf=${csrf}&phone=5500000000001` })
+    b.sockets[0]!.pairSuccess()
     b.sockets[0]!.open()
     b.sockets[0]!.emit('messages.upsert', { messages: [msg(ALICE_PN, 'S1', 'CORPO-SENTINELA secreto', 1_764_780_000, { pushName: 'NOME-SENTINELA' })] })
     b.sockets[0]!.emit('messages.upsert', { messages: [{ key: { remoteJid: ALICE_PN, id: 'S2' }, message: { conversation: 7 }, messageTimestamp: 'bad' }] })

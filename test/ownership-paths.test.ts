@@ -1,0 +1,113 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+
+/**
+ * r3856 ALTA 2: one factory creates sockets and touches the auth state, and it requires the volume lease.
+ * This census lists every place in src/ that creates a socket, loads/saves/wipes the auth state, connects,
+ * asks for a pairing code or sends. A NEW path (or a moved one) changes the census and fails this test:
+ * whoever adds it must route it through the guarded methods and update the list on purpose.
+ */
+const SRC = path.resolve(__dirname, '../src')
+
+const SINKS: Record<string, RegExp> = {
+  makeWASocket: /\bmakeWASocket\(/,
+  useMultiFileAuthState: /\buseMultiFileAuthState\(/,
+  loadAuth: /\bdeps\.loadAuth\(/,
+  createSocket: /\bdeps\.createSocket\(/,
+  saveCreds: /\.saveCreds\(/,
+  rmSync: /\brmSync\(|\bunlinkSync\(|\brmdirSync\(/,
+  connect: /\bthis\.connect\(\)/,
+  openSocket: /\bthis\.openSocket\(/,
+  sockPairing: /\bsock\.requestPairingCode\(/,
+  sockSend: /\bsock\.sendMessage\(/,
+}
+
+/** file :: enclosing method :: sink. index.ts lines sit inside the ConnectionDeps object (the factory's inputs). */
+const EXPECTED = [
+  'index.ts :: <top> :: makeWASocket',
+  'index.ts :: <top> :: useMultiFileAuthState',
+  'mcp/tools.ts :: <top> :: sockSend',
+  'wa/connection.ts :: doConnect :: openSocket',
+  'wa/connection.ts :: doConnect :: saveCreds',
+  'wa/connection.ts :: openLinkWindow :: connect',
+  'wa/connection.ts :: openSocket :: createSocket',
+  'wa/connection.ts :: openSocket :: loadAuth',
+  'wa/connection.ts :: requestPairingCode :: sockPairing',
+  'wa/connection.ts :: schedule :: connect',
+  'wa/connection.ts :: start :: connect',
+  'wa/connection.ts :: wipeAuth :: rmSync',
+].sort()
+
+function files(dir: string): string[] {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []))
+}
+
+const METHOD = /^ {2}(?:(?:private|public|protected|static|async|get)\s+)*([A-Za-z_]\w*)\s*\(.*\)(?:\s*:.*)?\s*\{\s*$/
+
+function census(): string[] {
+  const out: string[] = []
+  for (const f of files(SRC)) {
+    const rel = path.relative(SRC, f).split(path.sep).join('/')
+    let method = '<top>'
+    for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
+      const m = METHOD.exec(line)
+      if (m) method = m[1]!
+      if (/^\S/.test(line) && !line.startsWith('}')) method = '<top>'
+      if (/^\s*(\/\/|\*|\/\*)/.test(line) || /^import /.test(line)) continue
+      for (const [name, re] of Object.entries(SINKS)) if (re.test(line)) out.push(`${rel} :: ${method} :: ${name}`)
+    }
+  }
+  return out.sort()
+}
+
+function body(file: string, name: string): string {
+  const lines = fs.readFileSync(path.join(SRC, file), 'utf8').split('\n')
+  const start = lines.findIndex((l) => METHOD.exec(l)?.[1] === name)
+  expect(start, name).toBeGreaterThanOrEqual(0)
+  const end = lines.findIndex((l, i) => i > start && /^ {2}\}\s*$/.test(l))
+  return lines.slice(start, end + 1).join('\n')
+}
+
+describe('volume ownership census (r3856 ALTA 2)', () => {
+  it('every socket / auth / pairing / send path is one of the known, guarded ones', () => {
+    expect(census()).toEqual(EXPECTED)
+  })
+
+  it('the socket factory checks the lease before loading the auth state and again after each await', () => {
+    const b = body('wa/connection.ts', 'openSocket')
+    const guard = b.indexOf('if (!this.deps.ownsVolume()) throw new NotOwnerError()')
+    expect(guard).toBeGreaterThan(-1)
+    expect(guard).toBeLessThan(b.indexOf('deps.loadAuth('))
+    expect(b).toMatch(/const current = \(\) => [^\n]*this\.deps\.ownsVolume\(\)/)
+    expect(b.match(/if \(!current\(\)\)/g)).toHaveLength(2)
+  })
+
+  it('entry points refuse without the lease before any state change', () => {
+    for (const m of ['start', 'openLinkWindow', 'requestPairingCode', 'wipeAuth']) {
+      const b = body('wa/connection.ts', m)
+      const firstStatement = b.split('\n').slice(1).find((l) => l.trim() && !l.trim().startsWith('//'))!
+      expect(/ownsVolume\(\)/.test(firstStatement) || (m === 'start' && /this\.stopped = false/.test(firstStatement)), `${m}: ${firstStatement}`).toBe(true)
+      expect(b, m).toContain('this.deps.ownsVolume()')
+    }
+  })
+
+  it('creds are saved only while this instance owns the volume', () => {
+    expect(body('wa/connection.ts', 'doConnect')).toMatch(/if \(!live\(\) \|\| this\.refused \|\| !this\.deps\.ownsVolume\(\)\) return[\s\S]*saveCreds/)
+  })
+
+  it('a send runs only inside SendGuard.run, which re-checks the lease', () => {
+    const tools = fs.readFileSync(path.join(SRC, 'mcp/tools.ts'), 'utf8')
+    const i = tools.indexOf('sock.sendMessage(')
+    expect(tools.slice(Math.max(0, i - 600), i)).toContain('guard.run(')
+    const send = fs.readFileSync(path.join(SRC, 'wa/send.ts'), 'utf8')
+    expect(send.match(/isOwner\(\)/g)!.length).toBeGreaterThanOrEqual(2) // before admission and after the delay
+  })
+
+  it('index.ts wires ONE ownership function into both the connection and the send guard', () => {
+    const idx = fs.readFileSync(path.join(SRC, 'index.ts'), 'utf8')
+    expect(idx).toMatch(/const owns = \(\) => ownsVolume && store\.holdsLease\(/)
+    expect(idx).toContain('isOwner: owns,')
+    expect(idx).toContain('ownsVolume: owns,')
+  })
+})
