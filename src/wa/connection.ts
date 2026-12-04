@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import type { Logger } from 'pino'
 import { Ingestor, normalizeJid } from './ingest.js'
 import type { Store } from '../db.js'
@@ -92,6 +93,8 @@ export type ConnectionDeps = {
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (t: unknown) => void
   now?: () => number
+  writeCreds?: (file: string, snapshot: string) => Promise<void>
+  serializeCreds?: (creds: Record<string, any>) => string
 }
 
 /**
@@ -163,6 +166,8 @@ export class WhatsAppConnection {
   private pairingRequests: number[] = []
   private sock: SocketLike | null = null
   private connecting: Promise<void> | null = null
+  private connectingGeneration = -1
+  private authorizedGen = -1
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
@@ -225,14 +230,23 @@ export class WhatsAppConnection {
     }
   }
 
+  private confirmedMarkerMatches(): boolean {
+    try {
+      const creds = JSON.parse(fs.readFileSync(path.join(this.deps.authDir, 'creds.json'), 'utf8'))
+      const marker = JSON.parse(fs.readFileSync(path.join(this.deps.authDir, 'confirmed.json'), 'utf8'))
+      const accountHash = createHash('sha256').update(JSON.stringify(creds.account)).digest('hex')
+      return sessionStatus(creds) === 'confirmed' && marker.id === creds.me.id && marker.accountHash === accountHash
+    } catch { return false }
+  }
+
   /** Only a CONFIRMED pairing is a session. */
   private hasSession(): boolean {
-    return this.savedStatus() === 'confirmed'
+    return this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()
   }
 
   /** Wipes creds that never became a session. Owner only. */
   private discardProvisional(): void {
-    if (this.savedStatus() === 'provisional' && this.deps.ownsVolume()) {
+    if ((this.savedStatus() === 'provisional' || (this.savedStatus() === 'confirmed' && !this.confirmedMarkerMatches())) && this.deps.ownsVolume()) {
       this.wipeAuth()
       this.deps.log.info({ action: 'expired' }, 'provisional_discarded')
     }
@@ -259,11 +273,19 @@ export class WhatsAppConnection {
 
   /** At most one connect in flight. */
   private connect(): Promise<void> {
-    if (this.connecting) return this.connecting
-    this.connecting = this.doConnect().finally(() => {
-      this.connecting = null
+    const gen = this.generation
+    if (this.connecting && this.connectingGeneration === gen) return this.connecting
+    const previous = this.connecting
+    const task = (async () => {
+      if (previous) await previous
+      if (gen !== this.generation) return this.doConnect()
+      return this.doConnect()
+    })().finally(() => {
+      if (this.connecting === task) this.connecting = null
     })
-    return this.connecting
+    this.connecting = task
+    this.connectingGeneration = gen
+    return task
   }
 
   /**
@@ -290,32 +312,65 @@ export class WhatsAppConnection {
 
   private async doConnect(): Promise<void> {
     const gen = ++this.generation
+    const windowGen = this.windowGeneration
+    const deadline = this.linkWindowUntil
     this.buffer = []
     const opened = await this.openSocket(gen)
-    if (!opened) return
+    if (!opened || gen !== this.generation || (deadline !== null && (windowGen !== this.windowGeneration || this.now() > deadline))) {
+      if (opened) opened.sock.end(undefined)
+      return
+    }
     const { sock, auth } = opened
     if (sessionStatus(auth.state.creds) === 'confirmed') {
       this.state = 'connecting'
       this.confirmedGen = gen
+      this.authorizedGen = gen
     }
     this.sock = sock
     this.creds = auth.state.creds
     const live = () => sock === this.sock && gen === this.generation
+    let writes = Promise.resolve()
     sock.ev.on('creds.update', () => {
       // Never write creds of a dead, refused or foreign-owned socket, nor provisional creds outside a window.
       if (!live() || this.refused || !this.deps.ownsVolume()) return
       const status = sessionStatus(auth.state.creds)
-      if (status === 'confirmed' && this.confirmedGen !== gen) {
+      if (status === 'confirmed' && this.authorizedGen !== gen) {
         // The transition to confirmed must happen before the absolute deadline (clock check, not the timer).
-        if (!this.linkWindowOpen) {
+        if (windowGen !== this.windowGeneration || deadline === null || this.now() > deadline || !this.linkWindowOpen) {
           this.deps.log.warn({ action: 'expired' }, 'pairing_unconfirmed')
           this.expirePending()
           return
         }
         this.confirmedGen = gen
+        this.authorizedGen = gen
       }
       if (status !== 'confirmed' && !this.linkWindowOpen) return
-      auth.saveCreds().catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
+      writes = writes.then(async () => {
+        const file = path.join(this.deps.authDir, 'creds.json')
+        if (this.deps.writeCreds) await this.deps.writeCreds(file, '')
+        const writeStatus = sessionStatus(auth.state.creds)
+        if (writeStatus === 'confirmed' && this.authorizedGen !== gen) {
+          this.expirePending()
+          return
+        }
+        if (!live() || !this.deps.ownsVolume()) {
+          return
+        }
+        if (writeStatus !== 'confirmed' && !this.linkWindowOpen) return
+        const snapshot = (this.deps.serializeCreds ?? ((creds) => JSON.stringify(creds, (key, value) => value instanceof Uint8Array ? { type: 'Buffer', data: Array.from(value) } : value)))(auth.state.creds)
+        const tmp = `${file}.${process.pid}.${gen}.tmp`
+        fs.mkdirSync(this.deps.authDir, { recursive: true, mode: 0o700 })
+        fs.writeFileSync(tmp, snapshot, { mode: 0o600 })
+        fs.chmodSync(tmp, 0o600)
+        fs.renameSync(tmp, file)
+        if (writeStatus === 'confirmed' && this.authorizedGen === gen) {
+          const accountHash = createHash('sha256').update(JSON.stringify(auth.state.creds.account)).digest('hex')
+          const marker = JSON.stringify({ id: auth.state.creds.me?.id, accountHash })
+          const markerTmp = `${path.join(this.deps.authDir, 'confirmed.json')}.${process.pid}.${gen}.tmp`
+          fs.writeFileSync(markerTmp, marker, { mode: 0o600 })
+          fs.renameSync(markerTmp, path.join(this.deps.authDir, 'confirmed.json'))
+        }
+      }).catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
     })
     sock.ev.on('connection.update', (u: any) => {
       if (live()) this.onConnectionUpdate(sock, gen, u)
@@ -342,8 +397,10 @@ export class WhatsAppConnection {
     if (this.state === 'open') throw new LinkError('already linked')
     if (this.linkWindowOpen) throw new LinkError('a link window is already open')
     if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
-    // Leftovers of an older window are not a session: start the new window from nothing.
-    if (!this.sock) this.discardProvisional()
+    if (this.linkWindowUntil !== null) this.closeLinkWindow('expired')
+    this.generation++
+    this.dropSocket()
+    this.discardProvisional()
     this.refused = null
     this.windowGeneration++
     this.linkWindowUntil = this.now() + LINK_WINDOW_MS
@@ -354,7 +411,7 @@ export class WhatsAppConnection {
       if (wg === this.windowGeneration) this.closeLinkWindow('expired')
     }, LINK_WINDOW_MS)
     this.deps.log.info({ state: this.state }, 'link_window_opened')
-    if (!this.sock) await this.connect()
+    await this.connect()
   }
 
   closeLinkWindow(reason: 'expired' | 'linked' | 'stopped'): void {
@@ -367,11 +424,12 @@ export class WhatsAppConnection {
     this.deps.log.info({ action: reason }, 'link_window_closed')
     // Expiry without a confirmation accepted in time invalidates every pending link.
     const confirmed = this.hasSession() || this.confirmedGen === this.generation
-    if (reason === 'expired' && this.state !== 'open' && !confirmed) this.expirePending()
+    if (reason === 'expired' && this.state !== 'open' && !confirmed && this.authorizedGen !== this.generation) this.expirePending()
   }
 
   /** Ends a pending link: new generation (old callbacks and key writes die), no socket, provisional creds wiped. */
   private expirePending(): void {
+    if (this.authorizedGen === this.generation) return
     if (this.linkWindowUntil !== null) {
       this.clearTimer(this.windowTimer)
       this.windowTimer = null
