@@ -6,7 +6,7 @@ import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffM
 import { Store } from '../src/db.js'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; writeCreds?: (file: string, snapshot: string) => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket> } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket> } = {}) {
   const dir = tmpDir()
   const authDir = opts.authDir ?? path.join(dir, 'auth')
   const store = memStore()
@@ -41,7 +41,7 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
       sockets.push(s)
       return s
     },
-    writeCreds: opts.writeCreds,
+    beforeCredsWrite: opts.beforeCredsWrite,
     setTimer: (fn, ms) => {
       const t = { fn, ms }
       timers.push(t)
@@ -322,7 +322,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     let entered!: () => void
     const gate = new Promise<void>((r) => { release = r })
     const started = new Promise<void>((r) => { entered = r })
-    const t = setup({ writeCreds: async () => { entered(); await gate } })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
     await t.conn.start(); await t.conn.openLinkWindow()
     const a = t.last()
     await t.conn.requestPairingCode('5500000000001')
@@ -336,12 +336,35 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     expect(t.store.getMeta('account_pn')).toBeNull()
   })
 
+  it('T10 late write from dead window A cannot expire live window B', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const a = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    t.windowTimer().fn()
+    await t.conn.openLinkWindow()
+    const b = t.last()
+    a.pairSuccess()
+    release(); await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeUndefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(b.ended).toBe(false)
+    expect(t.conn.linkWindowOpen).toBe(true)
+    expect(t.sockets).toHaveLength(2)
+  })
+
   it('T4b refuses a queued confirmed write when its generation authorization is absent', async () => {
     let release!: () => void
     let entered!: () => void
     const gate = new Promise<void>((r) => { release = r })
     const started = new Promise<void>((r) => { entered = r })
-    const t = setup({ writeCreds: async () => { entered(); await gate } })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
     await t.conn.start(); await t.conn.openLinkWindow()
     t.last().pairSuccess()
     await started
@@ -356,7 +379,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     let entered!: () => void
     const gate = new Promise<void>((r) => { release = r })
     const started = new Promise<void>((r) => { entered = r })
-    const t = setup({ writeCreds: async () => { entered(); await gate } })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
     await t.conn.start(); await t.conn.openLinkWindow()
     t.last().pairSuccess()
     await started

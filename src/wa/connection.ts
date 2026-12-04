@@ -93,7 +93,7 @@ export type ConnectionDeps = {
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (t: unknown) => void
   now?: () => number
-  writeCreds?: (file: string, snapshot: string) => Promise<void>
+  beforeCredsWrite?: () => Promise<void>
   serializeCreds?: (creds: Record<string, any>) => string
 }
 
@@ -277,8 +277,10 @@ export class WhatsAppConnection {
     if (this.connecting && this.connectingGeneration === gen) return this.connecting
     const previous = this.connecting
     const task = (async () => {
-      if (previous) await previous
-      if (gen !== this.generation) return this.doConnect()
+      if (previous) {
+        await previous
+        if (gen !== this.generation) return
+      }
       return this.doConnect()
     })().finally(() => {
       if (this.connecting === task) this.connecting = null
@@ -346,17 +348,15 @@ export class WhatsAppConnection {
       }
       if (status !== 'confirmed' && !this.linkWindowOpen) return
       writes = writes.then(async () => {
-        const file = path.join(this.deps.authDir, 'creds.json')
-        if (this.deps.writeCreds) await this.deps.writeCreds(file, '')
+        if (this.deps.beforeCredsWrite) await this.deps.beforeCredsWrite()
+        if (!live() || !this.deps.ownsVolume()) return
         const writeStatus = sessionStatus(auth.state.creds)
         if (writeStatus === 'confirmed' && this.authorizedGen !== gen) {
           this.expirePending()
           return
         }
-        if (!live() || !this.deps.ownsVolume()) {
-          return
-        }
         if (writeStatus !== 'confirmed' && !this.linkWindowOpen) return
+        const file = path.join(this.deps.authDir, 'creds.json')
         const snapshot = (this.deps.serializeCreds ?? ((creds) => JSON.stringify(creds, (key, value) => value instanceof Uint8Array ? { type: 'Buffer', data: Array.from(value) } : value)))(auth.state.creds)
         const tmp = `${file}.${process.pid}.${gen}.tmp`
         fs.mkdirSync(this.deps.authDir, { recursive: true, mode: 0o700 })
