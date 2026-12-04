@@ -352,13 +352,17 @@ export class WhatsAppConnection {
       if (status !== 'confirmed' && !this.linkWindowOpen) return
       writes = writes.then(async () => {
         if (this.deps.beforeCredsWrite) await this.deps.beforeCredsWrite()
-        if (!live() || !this.deps.ownsVolume()) return
+        if (!this.deps.ownsVolume()) return
         const writeStatus = sessionStatus(auth.state.creds)
-        if (writeStatus === 'confirmed' && this.authorizedGen !== gen) {
-          this.expirePending()
-          return
+        if (writeStatus === 'confirmed') {
+          if (this.authorizedGen !== gen) {
+            if (!live()) return
+            this.expirePending()
+            return
+          }
+        } else {
+          if (!live() || !this.linkWindowOpen) return
         }
-        if (writeStatus !== 'confirmed' && !this.linkWindowOpen) return
         const file = path.join(this.deps.authDir, 'creds.json')
         const snapshot = (this.deps.serializeCreds ?? ((creds) => JSON.stringify(creds, (key, value) => value instanceof Uint8Array ? { type: 'Buffer', data: Array.from(value) } : value)))(auth.state.creds)
         const tmp = `${file}.${process.pid}.${gen}.tmp`
@@ -375,7 +379,18 @@ export class WhatsAppConnection {
           fs.renameSync(markerTmp, path.join(this.deps.authDir, 'confirmed.json'))
           this.pendingConfirmedWrites.delete(gen)
         }
-      }).catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
+      }).catch((err) => {
+        this.deps.log.error({ err }, 'creds_save_failed')
+        if (this.authorizedGen === gen && !this.confirmedMarkerMatches()) {
+          this.authorizedGen = -1
+          this.confirmedGen = -1
+          if (this.linkWindowUntil !== null) this.closeLinkWindow('stopped')
+          if (this.sock === sock) this.dropSocket()
+          if (this.state !== 'logged_out') this.state = 'awaiting_link'
+        }
+      }).finally(() => {
+        this.pendingConfirmedWrites.delete(gen)
+      })
     })
     sock.ev.on('connection.update', (u: any) => {
       if (live()) this.onConnectionUpdate(sock, gen, u)

@@ -451,6 +451,23 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     await expect(t.conn.requestPairingCode('5500000000001')).resolves.toBe('ABCD1234')
     expect(current.pairingCalls).toEqual(['5500000000001'])
     expect(FakeSocket.pairingRequests.at(-1)?.socket).toBe(current)
+
+    let releaseLate!: () => void
+    let enteredLate!: () => void
+    const lateGate = new Promise<void>((r) => { releaseLate = r })
+    const lateStarted = new Promise<void>((r) => { enteredLate = r })
+    let lateFirst = true
+    const stale = setup({ createSocket: async () => {
+      if (lateFirst) { lateFirst = false; enteredLate(); await lateGate }
+      return new FakeSocket()
+    } })
+    await stale.conn.start()
+    const staleOpening = stale.conn.openLinkWindow()
+    await lateStarted
+    ;(stale.conn as any).windowGeneration++
+    ;(stale.conn as any).linkWindowUntil = 1_700_000_000_000
+    releaseLate(); await staleOpening
+    expect(stale.last().ended).toBe(true)
   })
 
   it('T14 ignores a rejected stale loadAuth and connects the new window socket', async () => {
@@ -575,6 +592,36 @@ describe('r3912 persisted confirmation and pending save', () => {
     const restarted = setup({ authDir: t.authDir })
     await restarted.conn.start()
     expect(restarted.sockets).toHaveLength(1)
+  })
+
+  it('T17 persists an authorized confirmation after socket close 515 while its write is pending', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess()
+    await started
+    socket.close(Disconnect.restartRequired)
+    release(); await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeDefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+    const restarted = setup({ authDir: t.authDir })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(1)
+  })
+
+  it('T18 releases a failed confirmed write so a new link window can open', async () => {
+    const t = setup({ beforeCredsWrite: async () => { throw new Error('synthetic write failure') } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    await flush(); await flush()
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect((t.conn as any).pendingConfirmedWrites.size).toBe(0)
+    expect(t.lines.some((line) => line.includes('creds_save_failed'))).toBe(true)
+    expect(t.conn.linkWindowOpen).toBe(true)
   })
 })
 
