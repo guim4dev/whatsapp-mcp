@@ -62,32 +62,41 @@ async function spawnServer(dir: string, preloads: string[] = [], env: Record<str
   })
   c.stdout!.on('data', (x) => (text += x))
   c.stderr!.on('data', (x) => (text += x))
-  // Ready = HTTP listening AND the lease state we expect; a child that dies first is an explicit failure.
-  for (let i = 0; i < 300 && !(text.includes('"listening"') && text.includes(waitFor)); i++) {
-    if (c.exitCode !== null || c.signalCode !== null) throw new Error(`server exited early (code ${c.exitCode})`)
-    await new Promise((r) => setTimeout(r, 50))
+  const stop = async () => {
+    if (c.exitCode === null && c.signalCode === null) {
+      c.kill('SIGTERM')
+      await new Promise((r) => c.once('exit', r))
+    }
   }
-  if (!(text.includes('"listening"') && text.includes(waitFor))) throw new Error(`server not ready: ${waitFor}`)
-  for (let i = 0; i < 100; i++) {
-    const ok = await new Promise<boolean>((resolve) => {
-      http.get({ host: '127.0.0.1', port: p, path: '/healthz' }, (res) => {
-        res.resume()
-        resolve(res.statusCode === 200)
-      }).on('error', () => resolve(false))
-    })
-    if (ok) break
-    await new Promise((r) => setTimeout(r, 50))
+  try {
+    // Ready = HTTP listening AND the lease state we expect; a child that dies first is an explicit failure.
+    for (let i = 0; i < 300 && !(text.includes('"listening"') && text.includes(waitFor)); i++) {
+      if (c.exitCode !== null || c.signalCode !== null) throw new Error(`server exited early (code ${c.exitCode})`)
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    if (!(text.includes('"listening"') && text.includes(waitFor))) throw new Error(`server not ready: ${waitFor}`)
+    let healthy = false
+    for (let i = 0; i < 100; i++) {
+      if (c.exitCode !== null || c.signalCode !== null) throw new Error(`server exited during healthz wait (code ${c.exitCode})`)
+      healthy = await new Promise<boolean>((resolve) => {
+        http.get({ host: '127.0.0.1', port: p, path: '/healthz' }, (res) => {
+          res.resume()
+          resolve(res.statusCode === 200)
+        }).on('error', () => resolve(false))
+      })
+      if (healthy) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    if (!healthy) throw new Error('server not healthy: /healthz never returned 200')
+  } catch (error) {
+    await stop()
+    throw error
   }
   const proc: Proc = {
     child: c,
     port: p,
     out: () => text,
-    stop: async () => {
-      if (c.exitCode === null && c.signalCode === null) {
-        c.kill('SIGTERM')
-        await new Promise((r) => c.once('exit', r))
-      }
-    },
+    stop,
   }
   extra.push(proc)
   return proc
