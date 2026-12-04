@@ -168,6 +168,7 @@ export class WhatsAppConnection {
   private connecting: Promise<void> | null = null
   private connectingGeneration = -1
   private authorizedGen = -1
+  private readonly pendingConfirmedWrites = new Set<number>()
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
@@ -241,7 +242,7 @@ export class WhatsAppConnection {
 
   /** Only a CONFIRMED pairing is a session. */
   private hasSession(): boolean {
-    return this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()
+    return (this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()) || (this.authorizedGen === this.generation && this.confirmedGen === this.generation)
   }
 
   /** Wipes creds that never became a session. Owner only. */
@@ -278,7 +279,7 @@ export class WhatsAppConnection {
     const previous = this.connecting
     const task = (async () => {
       if (previous) {
-        await previous
+        await previous.catch((err) => this.deps.log.warn({ err }, 'stale_connect_failed'))
         if (gen !== this.generation) return
       }
       return this.doConnect()
@@ -323,7 +324,7 @@ export class WhatsAppConnection {
       return
     }
     const { sock, auth } = opened
-    if (sessionStatus(auth.state.creds) === 'confirmed') {
+    if (sessionStatus(auth.state.creds) === 'confirmed' && this.confirmedMarkerMatches()) {
       this.state = 'connecting'
       this.confirmedGen = gen
       this.authorizedGen = gen
@@ -345,6 +346,8 @@ export class WhatsAppConnection {
         }
         this.confirmedGen = gen
         this.authorizedGen = gen
+        this.pendingConfirmedWrites.add(gen)
+        this.state = 'connecting'
       }
       if (status !== 'confirmed' && !this.linkWindowOpen) return
       writes = writes.then(async () => {
@@ -364,11 +367,13 @@ export class WhatsAppConnection {
         fs.chmodSync(tmp, 0o600)
         fs.renameSync(tmp, file)
         if (writeStatus === 'confirmed' && this.authorizedGen === gen) {
-          const accountHash = createHash('sha256').update(JSON.stringify(auth.state.creds.account)).digest('hex')
+          const persistedCreds = JSON.parse(snapshot)
+          const accountHash = createHash('sha256').update(JSON.stringify(persistedCreds.account)).digest('hex')
           const marker = JSON.stringify({ id: auth.state.creds.me?.id, accountHash })
           const markerTmp = `${path.join(this.deps.authDir, 'confirmed.json')}.${process.pid}.${gen}.tmp`
           fs.writeFileSync(markerTmp, marker, { mode: 0o600 })
           fs.renameSync(markerTmp, path.join(this.deps.authDir, 'confirmed.json'))
+          this.pendingConfirmedWrites.delete(gen)
         }
       }).catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
     })
@@ -394,6 +399,7 @@ export class WhatsAppConnection {
   /** Opens a link window: starts a socket so WhatsApp hands us a QR / accepts a pairing code. */
   async openLinkWindow(): Promise<void> {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    if (this.pendingConfirmedWrites.has(this.generation) && this.authorizedGen === this.generation) throw new LinkError('a confirmed link is being saved')
     if (this.state === 'open') throw new LinkError('already linked')
     if (this.linkWindowOpen) throw new LinkError('a link window is already open')
     if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
@@ -411,7 +417,16 @@ export class WhatsAppConnection {
       if (wg === this.windowGeneration) this.closeLinkWindow('expired')
     }, LINK_WINDOW_MS)
     this.deps.log.info({ state: this.state }, 'link_window_opened')
-    await this.connect()
+    try {
+      await this.connect()
+    } catch (err) {
+      if (wg === this.windowGeneration) {
+        this.closeLinkWindow('stopped')
+        this.dropSocket()
+        if (this.state !== 'logged_out') this.state = 'awaiting_link'
+      }
+      throw err
+    }
   }
 
   closeLinkWindow(reason: 'expired' | 'linked' | 'stopped'): void {

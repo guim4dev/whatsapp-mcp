@@ -4,9 +4,10 @@ import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
+import { BufferJSON } from '@whiskeysockets/baileys'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket> } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string } = {}) {
   const dir = tmpDir()
   const authDir = opts.authDir ?? path.join(dir, 'auth')
   const store = memStore()
@@ -42,6 +43,7 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
       return s
     },
     beforeCredsWrite: opts.beforeCredsWrite,
+    serializeCreds: opts.serializeCreds,
     setTimer: (fn, ms) => {
       const t = { fn, ms }
       timers.push(t)
@@ -423,9 +425,13 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     release(); await Promise.all([openingA, openingB])
     expect(t.sockets).toHaveLength(1)
     expect(t.conn.socket).toBeNull()
+    const current = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    expect(current.pairingCalls).toEqual(['5500000000001'])
+    expect(FakeSocket.pairingRequests.at(-1)?.socket).toBe(current)
   })
 
-  it('T8 discards a socket created after its window changed', async () => {
+  it('T8 drops stale socket creation and sends the pairing request to B socket', async () => {
     let release!: () => void
     let entered!: () => void
     const gate = new Promise<void>((r) => { release = r })
@@ -435,11 +441,67 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     await t.conn.start()
     const openingA = t.conn.openLinkWindow()
     await started
-    ;(t.conn as any).windowGeneration++
-    ;(t.conn as any).linkWindowUntil = 1_700_000_000_000 + LINK_WINDOW_MS
-    release(); await openingA
+    t.tick(LINK_WINDOW_MS + 1)
+    const openingB = t.conn.openLinkWindow()
+    release(); await Promise.all([openingA, openingB])
+    expect(t.sockets).toHaveLength(2)
+    expect(t.sockets[0]!.ended).toBe(true)
+    const current = t.last()
+    expect(current.ended).toBe(false)
+    await expect(t.conn.requestPairingCode('5500000000001')).resolves.toBe('ABCD1234')
+    expect(current.pairingCalls).toEqual(['5500000000001'])
+    expect(FakeSocket.pairingRequests.at(-1)?.socket).toBe(current)
+  })
+
+  it('T14 ignores a rejected stale loadAuth and connects the new window socket', async () => {
+    let reject!: (err: Error) => void
+    let entered!: () => void
+    const started = new Promise<void>((r) => { entered = r })
+    const gate = new Promise<any>((_r, j) => { reject = j })
+    let first = true
+    const t = setup({ loadAuth: async (dir) => { if (first) { first = false; entered(); return gate } return fakeAuth(false)(dir) } })
+    await t.conn.start()
+    const a = t.conn.openLinkWindow()
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    const b = t.conn.openLinkWindow()
+    reject(new Error('stale load failed'))
+    await expect(a).rejects.toThrow('stale load failed')
+    await expect(b).resolves.toBeUndefined()
+    const current = t.last()
+    expect(current).not.toBeUndefined()
+    await expect(t.conn.requestPairingCode('5500000000001')).resolves.toBe('ABCD1234')
+    expect(current.pairingCalls).toEqual(['5500000000001'])
+  })
+
+  it('T15 ignores a rejected stale createSocket and connects the new window socket', async () => {
+    let reject!: (err: Error) => void
+    let entered!: () => void
+    const started = new Promise<void>((r) => { entered = r })
+    const gate = new Promise<FakeSocket>((_r, j) => { reject = j })
+    let first = true
+    const t = setup({ createSocket: async () => { if (first) { first = false; entered(); return gate } return new FakeSocket() } })
+    await t.conn.start()
+    const a = t.conn.openLinkWindow()
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    const b = t.conn.openLinkWindow()
+    reject(new Error('stale socket failed'))
+    await expect(a).rejects.toThrow('stale socket failed')
+    await expect(b).resolves.toBeUndefined()
+    const current = t.last()
+    await expect(t.conn.requestPairingCode('5500000000001')).resolves.toBe('ABCD1234')
+    expect(current.pairingCalls).toEqual(['5500000000001'])
+  })
+
+  it('T16 closes a failed new window and allows a later window', async () => {
+    let fail = true
+    const t = setup({ createSocket: async () => { if (fail) { fail = false; throw new Error('new socket failed') } return new FakeSocket() } })
+    await t.conn.start()
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('new socket failed')
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
     expect(t.sockets).toHaveLength(1)
-    expect(t.last().ended).toBe(true)
+    expect(t.conn.linkWindowOpen).toBe(true)
   })
 
   it('T9 rejects confirmation after the absolute deadline before timer callback', async () => {
@@ -451,6 +513,68 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     await flush()
     expect(t.credsOnDisk()?.account).toBeUndefined()
     expect(t.store.getMeta('account_pn')).toBeNull()
+  })
+})
+
+describe('r3912 persisted confirmation and pending save', () => {
+  it('T11 keeps a confirmed account with byte fields across production serializer restart', async () => {
+    const dir = tmpDir()
+    const authDir = path.join(dir, 'auth')
+    const bytes = new Uint8Array([1, 2, 255])
+    const buffer = Buffer.from([9, 8, 7])
+    const serializer = (creds: Record<string, any>) => JSON.stringify(creds, BufferJSON.replacer)
+    const loadAuth = async (target: string) => {
+      const file = path.join(target, 'creds.json')
+      const creds = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8'), BufferJSON.reviver) : { registered: false }
+      return { state: { creds, keys: {} }, saveCreds: async () => {} }
+    }
+    const t = setup({ authDir, serializeCreds: serializer, loadAuth })
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    t.last().creds!.account.byteField = bytes
+    t.last().creds!.account.bufferField = buffer
+    await flush(); await flush()
+    const persisted = JSON.parse(fs.readFileSync(path.join(authDir, 'creds.json'), 'utf8'), BufferJSON.reviver)
+    expect(persisted.account.byteField).toEqual(Buffer.from(bytes))
+    expect(persisted.account.bufferField).toEqual(buffer)
+
+    const t2 = setup({ authDir, serializeCreds: serializer, loadAuth })
+    await t2.conn.start()
+    expect(t2.sockets).toHaveLength(1)
+    expect((t2.conn as any).confirmedGen).toBe(t2.conn.generation)
+    expect(t2.credsOnDisk()?.account).toBeDefined()
+  })
+
+  it('T12 does not promote confirmed creds without a matching marker', async () => {
+    const t = setup({ creds: CONFIRMED_CREDS, loadAuth: async (dir) => {
+      fs.rmSync(path.join(dir, 'confirmed.json'))
+      return fakeAuth(true)(dir)
+    } })
+    await t.conn.start()
+    expect((t.conn as any).confirmedGen).toBe(-1)
+    expect(t.sockets).toHaveLength(1)
+  })
+
+  it('T13 keeps an accepted confirmation while its write is pending after the deadline', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const sock = t.last()
+    sock.pairSuccess()
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    for (const timer of [...t.timers]) timer.fn()
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('a confirmed link is being saved')
+    release(); await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeDefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+    const restarted = setup({ authDir: t.authDir })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(1)
   })
 })
 

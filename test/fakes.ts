@@ -20,6 +20,7 @@ export const MCP_TOKEN = 'test-mcp-token-0123456789abcdef0123456789abcdef'
 export const LINK_TOKEN = 'test-link-token-fedcba9876543210fedcba9876543210'
 
 export class FakeSocket implements SocketLike {
+  static pairingRequests: { socket: FakeSocket; phone: string }[] = []
   ev = new EventEmitter()
   user: SocketLike['user'] = undefined
   ended = false
@@ -40,6 +41,7 @@ export class FakeSocket implements SocketLike {
   }
   /** Like Baileys 7.0.1 (lib/Socket/socket.js:596-606): writes a PROVISIONAL creds.me before the user confirms. */
   async requestPairingCode(phone: string): Promise<string> {
+    FakeSocket.pairingRequests.push({ socket: this, phone })
     this.pairingCalls.push(phone)
     if (this.creds) {
       this.creds.pairingCode = 'ABCD1234'
