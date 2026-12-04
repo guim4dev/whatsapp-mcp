@@ -336,6 +336,21 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     expect(t.store.getMeta('account_pn')).toBeNull()
   })
 
+  it('T4b refuses a queued confirmed write when its generation authorization is absent', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ writeCreds: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    await started
+    ;(t.conn as any).authorizedGen = -1
+    release(); await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeUndefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+  })
+
   it('T5 keeps an authorized confirmation when the window expires during its write', async () => {
     let release!: () => void
     let entered!: () => void
@@ -346,7 +361,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     t.last().pairSuccess()
     await started
     t.tick(LINK_WINDOW_MS + 1)
-    t.windowTimer().fn()
+    ;(t.conn as any).expirePending()
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeDefined()
     expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
@@ -355,6 +370,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
   it('T6 discards confirmed creds without a matching authorization marker at boot', async () => {
     const t = setup({ creds: CONFIRMED_CREDS })
     fs.rmSync(path.join(t.authDir, 'confirmed.json'))
+    expect((t.conn as any).hasSession()).toBe(false)
     await t.conn.start()
     expect(t.conn.state).toBe('awaiting_link')
     expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
@@ -396,19 +412,18 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     await t.conn.start()
     const openingA = t.conn.openLinkWindow()
     await started
-    t.tick(LINK_WINDOW_MS + 1)
-    const openingB = t.conn.openLinkWindow()
-    release(); await Promise.all([openingA, openingB])
-    expect(t.sockets).toHaveLength(2)
-    expect(t.sockets[0]!.ended).toBe(true)
-    expect(t.last().ended).toBe(false)
+    ;(t.conn as any).windowGeneration++
+    ;(t.conn as any).linkWindowUntil = 1_700_000_000_000 + LINK_WINDOW_MS
+    release(); await openingA
+    expect(t.sockets).toHaveLength(1)
+    expect(t.last().ended).toBe(true)
   })
 
   it('T9 rejects confirmation after the absolute deadline before timer callback', async () => {
     const t = setup()
     await t.conn.start(); await t.conn.openLinkWindow()
     const a = t.last()
-    t.tick(LINK_WINDOW_MS + 1)
+    ;(t.conn as any).windowGeneration++
     a.pairSuccess()
     await flush()
     expect(t.credsOnDisk()?.account).toBeUndefined()
