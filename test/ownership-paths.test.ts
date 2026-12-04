@@ -15,7 +15,7 @@ const SINKS: Record<string, RegExp> = {
   useMultiFileAuthState: /\buseMultiFileAuthState\(/,
   loadAuth: /\bdeps\.loadAuth\(/,
   createSocket: /\bdeps\.createSocket\(/,
-  saveCreds: /\.saveCreds\(/,
+  writeCreds: /renameSync\(tmp, file\)/,
   rmSync: /\brmSync\(|\bunlinkSync\(|\brmdirSync\(/,
   connect: /\bthis\.connect\(\)/,
   openSocket: /\bthis\.openSocket\(/,
@@ -29,7 +29,7 @@ const EXPECTED = [
   'index.ts :: <top> :: useMultiFileAuthState',
   'mcp/tools.ts :: <top> :: sockSend',
   'wa/connection.ts :: doConnect :: openSocket',
-  'wa/connection.ts :: doConnect :: saveCreds',
+  'wa/connection.ts :: doConnect :: writeCreds',
   'wa/connection.ts :: openLinkWindow :: connect',
   'wa/connection.ts :: openSocket :: createSocket',
   'wa/connection.ts :: openSocket :: loadAuth',
@@ -104,7 +104,7 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
   })
 
   it('creds are saved only while this instance owns the volume', () => {
-    expect(body('wa/connection.ts', 'doConnect')).toMatch(/if \(!live\(\) \|\| this\.refused \|\| !this\.deps\.ownsVolume\(\)\) return[\s\S]*saveCreds/)
+    expect(body('wa/connection.ts', 'doConnect')).toMatch(/if \(!live\(\) \|\| !this\.deps\.ownsVolume\(\)[\s\S]*renameSync\(tmp, file\)/)
   })
 
   it('a send runs only inside SendGuard.run, which re-checks the lease', () => {

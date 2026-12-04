@@ -1,11 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; writeCreds?: (file: string, snapshot: string) => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket> } = {}) {
   const dir = tmpDir()
   const authDir = opts.authDir ?? path.join(dir, 'auth')
   const store = memStore()
@@ -16,6 +17,9 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
   if (creds) {
     fs.mkdirSync(authDir, { recursive: true })
     fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify(creds))
+    if ((creds as any).account && (creds as any).me?.id) {
+      fs.writeFileSync(path.join(authDir, 'confirmed.json'), JSON.stringify({ id: (creds as any).me.id, accountHash: createHash('sha256').update(JSON.stringify((creds as any).account)).digest('hex') }))
+    }
   }
   const owner = { value: opts.owner ?? true }
   const { log, lines } = captureLogger()
@@ -24,14 +28,20 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
     store,
     log,
     ownsVolume: opts.owns ?? (() => owner.value),
-    loadAuth: fakeAuth(false),
+    loadAuth: opts.loadAuth ?? fakeAuth(false),
     createSocket: (auth) => {
+      if (opts.createSocket) {
+        const s = opts.createSocket(auth)
+        if (s instanceof Promise) return s.then((socket) => { socket.creds = auth.creds; socket.keys = auth.keys; sockets.push(socket); return socket })
+        s.creds = auth.creds; s.keys = auth.keys; sockets.push(s); return s
+      }
       const s = new FakeSocket()
       s.creds = auth.creds
       s.keys = auth.keys
       sockets.push(s)
       return s
     },
+    writeCreds: opts.writeCreds,
     setTimer: (fn, ms) => {
       const t = { fn, ms }
       timers.push(t)
@@ -262,6 +272,147 @@ describe('identity gating and generations (review r2 reproductions)', () => {
     t.last().open()
     expect(t.conn.stillBound(b1)).toBe(false)
     expect(t.conn.binding()!.generation).toBeGreaterThan(b1.generation)
+  })
+})
+
+describe('pairing window ownership (r3863)', () => {
+  it('T1 rejects a late confirmation from the expired window after opening a new one', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const a = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    t.tick(LINK_WINDOW_MS + 1)
+    await t.conn.openLinkWindow()
+    a.pairSuccess()
+    await flush()
+    expect(t.sockets).toHaveLength(2)
+    expect(a.ended).toBe(true)
+    expect(t.credsOnDisk()?.account).toBeUndefined()
+    expect(t.store.getMeta('account_pn')).toBeNull()
+  })
+
+  it('T2 accepts confirmation from the new window within its deadline', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    t.tick(LINK_WINDOW_MS + 1)
+    await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    await flush()
+    expect(t.credsOnDisk()?.account).toBeDefined()
+  })
+
+  it('T3 creates a new socket after a stopped window', async () => {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    const a = t.last()
+    t.conn.closeLinkWindow('stopped')
+    await t.conn.openLinkWindow()
+    expect(t.last()).not.toBe(a)
+    expect(t.sockets).toHaveLength(2)
+    expect(a.ended).toBe(true)
+  })
+})
+
+describe('authorized credential persistence and pending sockets (r3903)', () => {
+  it('T4 discards a provisional write after its window expires before release', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ writeCreds: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const a = t.last()
+    await t.conn.requestPairingCode('5500000000001')
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    t.windowTimer().fn()
+    a.pairSuccess()
+    release(); await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeUndefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(t.store.getMeta('account_pn')).toBeNull()
+  })
+
+  it('T5 keeps an authorized confirmation when the window expires during its write', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ writeCreds: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    t.windowTimer().fn()
+    release(); await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeDefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+  })
+
+  it('T6 discards confirmed creds without a matching authorization marker at boot', async () => {
+    const t = setup({ creds: CONFIRMED_CREDS })
+    fs.rmSync(path.join(t.authDir, 'confirmed.json'))
+    await t.conn.start()
+    expect(t.conn.state).toBe('awaiting_link')
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+  })
+
+  it('confirmed session reconnect authorizes credential updates for its generation', async () => {
+    const t = setup({ creds: CONFIRMED_CREDS })
+    await t.conn.start()
+    t.last().emit('creds.update', t.last().creds)
+    await flush()
+    expect(t.credsOnDisk()?.account).toBeDefined()
+    expect(t.conn.state).toBe('connecting')
+  })
+
+  it('T7 waits for stale loadAuth and publishes only the new window socket', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    let first = true
+    const t = setup({ loadAuth: async (dir) => { if (first) { first = false; entered(); await gate } return fakeAuth(false)(dir) } })
+    await t.conn.start()
+    const openingA = t.conn.openLinkWindow()
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    const openingB = t.conn.openLinkWindow()
+    release(); await Promise.all([openingA, openingB])
+    expect(t.sockets).toHaveLength(1)
+    expect(t.conn.socket).toBeNull()
+  })
+
+  it('T8 discards a socket created after its window changed', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    let first = true
+    const t = setup({ createSocket: async (_auth) => { if (first) { first = false; entered(); await gate } return new FakeSocket() } })
+    await t.conn.start()
+    const openingA = t.conn.openLinkWindow()
+    await started
+    t.tick(LINK_WINDOW_MS + 1)
+    const openingB = t.conn.openLinkWindow()
+    release(); await Promise.all([openingA, openingB])
+    expect(t.sockets).toHaveLength(2)
+    expect(t.sockets[0]!.ended).toBe(true)
+    expect(t.last().ended).toBe(false)
+  })
+
+  it('T9 rejects confirmation after the absolute deadline before timer callback', async () => {
+    const t = setup()
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const a = t.last()
+    t.tick(LINK_WINDOW_MS + 1)
+    a.pairSuccess()
+    await flush()
+    expect(t.credsOnDisk()?.account).toBeUndefined()
+    expect(t.store.getMeta('account_pn')).toBeNull()
   })
 })
 
