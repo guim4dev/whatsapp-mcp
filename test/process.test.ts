@@ -76,16 +76,20 @@ async function spawnServer(dir: string, preloads: string[] = [], env: Record<str
     }
     if (!(text.includes('"listening"') && text.includes(waitFor))) throw new Error(`server not ready: ${waitFor}`)
     let healthy = false
-    for (let i = 0; i < 100; i++) {
+    const healthDeadline = Date.now() + 10_000
+    for (let i = 0; i < 100 && Date.now() < healthDeadline; i++) {
       if (c.exitCode !== null || c.signalCode !== null) throw new Error(`server exited during healthz wait (code ${c.exitCode})`)
+      const remaining = healthDeadline - Date.now()
       healthy = await new Promise<boolean>((resolve) => {
-        http.get({ host: '127.0.0.1', port: p, path: '/healthz' }, (res) => {
+        const request = http.get({ host: '127.0.0.1', port: p, path: '/healthz' }, (res) => {
           res.resume()
           resolve(res.statusCode === 200)
-        }).on('error', () => resolve(false))
+        })
+        request.setTimeout(Math.min(1_000, remaining), () => request.destroy())
+        request.on('error', () => resolve(false))
       })
       if (healthy) break
-      await new Promise((r) => setTimeout(r, 50))
+      await new Promise((r) => setTimeout(r, Math.min(50, Math.max(0, healthDeadline - Date.now()))))
     }
     if (!healthy) throw new Error('server not healthy: /healthz never returned 200')
   } catch (error) {
