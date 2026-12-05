@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
+import { Disconnect, LINK_WINDOW_MS, LOGOUT_TIMEOUT_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
@@ -798,7 +798,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     ;(t.conn as any).schedule(0)
     let startDone = false
     const restart = t.conn.start().then(() => { startDone = true })
-    for (const timer of [...t.timers]) timer.fn()
+    for (const timer of [...t.timers].filter((timer) => timer.ms === 0)) timer.fn()
     await flush(); await flush()
     expect(t.sockets).toHaveLength(1)
     expect(startDone).toBe(false)
@@ -808,6 +808,23 @@ describe('r3912 persisted confirmation and pending save', () => {
     await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeDefined()
     expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+  })
+
+  it('T27 times out a refused logout, wipes auth, and releases the link window', async () => {
+    const t = setup({ creds: CONFIRMED_CREDS })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const socket = t.last()
+    socket.logoutImpl = () => new Promise<void>(() => {})
+    socket.open(STRANGER_PN)
+    expect(t.conn.refused).toBe('account_mismatch')
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(true)
+    t.tick(LOGOUT_TIMEOUT_MS + 1)
+    for (const timer of [...t.timers]) timer.fn()
+    await flush(); await flush()
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
   })
 })
 

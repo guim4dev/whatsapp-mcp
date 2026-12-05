@@ -131,6 +131,7 @@ export const LINK_WINDOW_MS = 10 * 60_000
 export const PAIRING_COOLDOWN_MS = 60_000
 export const PAIRING_MAX_PER_WINDOW = 3
 export const MAX_BUFFERED_EVENTS = 10_000
+export const LOGOUT_TIMEOUT_MS = 5_000
 
 export class LinkError extends Error {}
 /** This instance does not hold the data-volume lease: it must not touch the WhatsApp session. */
@@ -579,9 +580,22 @@ export class WhatsAppConnection {
       const cleanup = { gen, done: Promise.resolve() }
       cleanup.done = (async () => {
         try {
-          await sock.logout?.('account mismatch')
-        } catch {
-          /* logout failure does not skip local cleanup */
+          await new Promise<void>((resolve) => {
+            let settled = false
+            let timer: unknown
+            const finish = () => {
+              if (settled) return
+              settled = true
+              this.clearTimer(timer)
+              resolve()
+            }
+            timer = this.setTimer(finish, LOGOUT_TIMEOUT_MS)
+            try {
+              Promise.resolve(sock.logout?.('account mismatch')).then(finish, finish)
+            } catch {
+              finish()
+            }
+          })
         } finally {
           try {
             sock.end(undefined)
