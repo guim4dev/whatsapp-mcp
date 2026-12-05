@@ -260,12 +260,12 @@ export class WhatsAppConnection {
    * Owner only. Returns the active epoch dir. When none is usable, points CURRENT at a new empty epoch.
    * Then removes legacy root files and every other epoch. Throws NotOwnerError as soon as the lease is lost.
    */
-  private ensureEpochDir(): string {
+  private ensureEpochDir(strictGc = false): string {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
     const active = this.activeEpochDir()
     if (active) {
-      this.removeLegacyAuthFiles()
-      this.collectOldEpochs(path.basename(active))
+      this.removeLegacyAuthFiles(strictGc)
+      this.collectOldEpochs(path.basename(active), strictGc)
       if (!this.deps.ownsVolume()) throw new NotOwnerError()
       return active
     }
@@ -273,14 +273,14 @@ export class WhatsAppConnection {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
     atomicWrite(path.join(this.deps.authDir, 'CURRENT'), id)
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
-    this.removeLegacyAuthFiles()
-    this.collectOldEpochs(id)
+    this.removeLegacyAuthFiles(strictGc)
+    this.collectOldEpochs(id, strictGc)
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
     return path.join(this.deps.authDir, 'epochs', id)
   }
 
   /** Stops at once when the lease is lost. The caller checks the lease after this call. */
-  private removeLegacyAuthFiles(): void {
+  private removeLegacyAuthFiles(strict = false): void {
     for (const name of fs.readdirSync(this.deps.authDir)) {
       if (name === 'CURRENT' || name === 'epochs') continue
       if (!this.deps.ownsVolume()) return
@@ -289,13 +289,14 @@ export class WhatsAppConnection {
         if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
         else fs.rmSync(entry, { recursive: true, force: true })
       } catch (err) {
+        if (strict) throw err
         this.deps.log.error({ err }, 'auth_gc_failed')
       }
     }
   }
 
   /** Stops at once when the lease is lost. The caller checks the lease after this call. */
-  private collectOldEpochs(activeId: string): void {
+  private collectOldEpochs(activeId: string, strict = false): void {
     const epochsDir = path.join(this.deps.authDir, 'epochs')
     for (const id of fs.readdirSync(epochsDir)) {
       if (id === activeId) continue
@@ -305,6 +306,7 @@ export class WhatsAppConnection {
         if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
         else fs.rmSync(entry, { recursive: true, force: true })
       } catch (err) {
+        if (strict) throw err
         this.deps.log.error({ err }, 'auth_gc_failed')
       }
     }
@@ -826,7 +828,12 @@ export class WhatsAppConnection {
       return
     }
     if (action === 'relink') {
-      this.wipeAuth()
+      try {
+        this.wipeAuth()
+      } catch (err) {
+        this.revocationPending = true
+        this.deps.log.error({ err }, 'auth_revoke_failed')
+      }
       this.state = 'logged_out'
       this.me = null
       if (this.linkWindowUntil) this.closeLinkWindow('stopped')
@@ -861,46 +868,25 @@ export class WhatsAppConnection {
     if (cleanupGen !== undefined && ((this.pendingSave && this.pendingSave.gen > cleanupGen) || this.persistedConfirmedGen > cleanupGen)) return false
     this.revocationPending = true
     this.revokePendingSave()
-    let oldDir: string
     try {
-      oldDir = this.ensureEpochDir()
-    } catch (err) {
-      if (err instanceof NotOwnerError) return false
-      throw err
-    }
-    let markerWritten = false
-    try {
+      const oldDir = this.ensureEpochDir(true)
       if (!this.deps.ownsVolume()) return false
       atomicWrite(path.join(oldDir, 'REVOKED'), 'revoked')
-      markerWritten = true
-    } catch (err) {
-      this.deps.log.error({ err }, 'auth_revoke_failed')
-    }
-    if (!this.deps.ownsVolume()) {
-      this.revocationPending = true
-      return false
-    }
-    const newId = this.createEpoch()
-    try {
+      if (!this.deps.ownsVolume()) return false
+      const newId = this.createEpoch()
       if (!this.deps.ownsVolume()) return false
       atomicWrite(path.join(this.deps.authDir, 'CURRENT'), newId)
+      if (!this.deps.ownsVolume()) return false
+      this.collectOldEpochs(newId, true)
+      if (!this.deps.ownsVolume()) return false
+      this.revocationPending = false
+      return true
     } catch (err) {
+      if (err instanceof NotOwnerError) return false
       this.deps.log.error({ err }, 'auth_revoke_failed')
       this.revocationPending = true
       return false
     }
-    if (!this.deps.ownsVolume()) {
-      this.revocationPending = true
-      return false
-    }
-    this.revocationPending = false
-    if (!markerWritten) this.deps.log.error({}, 'auth_revoke_failed')
-    this.collectOldEpochs(newId)
-    if (!this.deps.ownsVolume()) {
-      this.revocationPending = true
-      return false
-    }
-    return true
   }
 
   async requestPairingCode(phone: string): Promise<string> {

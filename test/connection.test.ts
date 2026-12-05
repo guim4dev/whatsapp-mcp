@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Disconnect, LINK_WINDOW_MS, LOGOUT_TIMEOUT_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
@@ -101,6 +101,8 @@ const flush = () => new Promise((r) => setImmediate(r))
 
 const enospc = () => Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
 
+afterEach(() => vi.restoreAllMocks())
+
 describe('classifyDisconnect', () => {
   it('maps codes to actions', () => {
     expect(classifyDisconnect(Disconnect.loggedOut)).toBe('relink')
@@ -117,6 +119,111 @@ describe('classifyDisconnect', () => {
     expect(backoffMs(0, mid)).toBe(1000)
     expect(backoffMs(3, mid)).toBe(8000)
     expect(backoffMs(20, mid)).toBe(60000)
+  })
+})
+
+describe('r3958: auth revocation tolerates a read-only volume', () => {
+  function failEpochCreation(t: ReturnType<typeof setup>) {
+    const mkdir = fs.mkdirSync
+    return vi.spyOn(fs, 'mkdirSync').mockImplementation(((dir: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+      const target = String(dir)
+      if (target.startsWith(path.join(t.authDir, 'epochs') + path.sep) && !fs.existsSync(target)) {
+        const err = Object.assign(new Error('read-only file system'), { code: 'EROFS' })
+        throw err
+      }
+      return mkdir.call(fs, dir, options as any)
+    }) as typeof fs.mkdirSync)
+  }
+
+  async function confirmedConnection() {
+    const t = setup()
+    await t.conn.start()
+    await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    await flush(); await flush()
+    t.last().open()
+    return t
+  }
+
+  async function confirmedConnectionWithGcFailure(fail: () => boolean) {
+    const t = setup({ registered: true, removeAuthEntry: (entry) => {
+      if (fail() && fs.existsSync(path.join(entry, 'REVOKED'))) {
+        throw Object.assign(new Error('read-only file system'), { code: 'EROFS' })
+      }
+      fs.rmSync(entry, { recursive: true, force: true })
+    } })
+    await t.conn.start()
+    t.last().open()
+    fs.mkdirSync(path.join(t.authDir, 'epochs', '1700000000001-1111111111111111'))
+    return t
+  }
+
+  it('T40 logout closes the session when creating the next epoch fails', async () => {
+    const t = await confirmedConnection()
+    const mkdir = failEpochCreation(t)
+    expect(() => t.last().close(Disconnect.loggedOut)).not.toThrow()
+    expect(t.conn.state).toBe('logged_out')
+    expect((t.conn as any).me).toBeNull()
+    expect(t.lines.some((line) => line.includes('auth_revoke_failed'))).toBe(true)
+    expect((t.conn as any).hasSession()).toBe(false)
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('auth revocation could not be completed')
+    mkdir.mockRestore()
+  })
+
+  it('T41 invalid CURRENT and EROFS while making an epoch keeps logout closed', async () => {
+    const t = await confirmedConnection()
+    fs.writeFileSync(path.join(t.authDir, 'CURRENT'), 'invalid')
+    const mkdir = failEpochCreation(t)
+    expect(() => t.last().close(Disconnect.loggedOut)).not.toThrow()
+    expect(t.conn.state).toBe('logged_out')
+    expect((t.conn as any).me).toBeNull()
+    expect(t.lines.some((line) => line.includes('auth_revoke_failed'))).toBe(true)
+    expect((t.conn as any).hasSession()).toBe(false)
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('auth revocation could not be completed')
+    mkdir.mockRestore()
+  })
+
+  it('T42 retries revocation after the volume becomes writable without reusing old creds', async () => {
+    const t = await confirmedConnection()
+    const oldEpoch = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    const mkdir = failEpochCreation(t)
+    t.last().close(Disconnect.loggedOut)
+    mkdir.mockRestore()
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    const current = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    expect(current).not.toBe(oldEpoch)
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', current, 'creds.json'))).toBe(false)
+    expect(!fs.existsSync(path.join(t.authDir, 'epochs', oldEpoch)) || fs.existsSync(path.join(t.authDir, 'epochs', oldEpoch, 'REVOKED'))).toBe(true)
+    expect((t.conn as any).revocationPending).toBe(false)
+    expect(t.conn.linkWindowOpen).toBe(true)
+  })
+
+  it('T43 retries failed account mismatch cleanup after EROFS without an unhandled rejection', async () => {
+    const t = setup()
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess(STRANGER_PN)
+    const mkdir = failEpochCreation(t)
+    socket.open(STRANGER_PN)
+    await flush(); await flush()
+    mkdir.mockRestore()
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect((t.conn as any).cleanup).toBeNull()
+    expect((t.conn as any).revocationPending).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
+  })
+
+  it('T44 filesystem garbage collection failure keeps revocation pending and retries', async () => {
+    let fail = true
+    const t = await confirmedConnectionWithGcFailure(() => fail)
+    expect(() => t.last().close(Disconnect.loggedOut)).not.toThrow()
+    expect((t.conn as any).revocationPending).toBe(true)
+    expect(t.lines.some((line) => line.includes('auth_revoke_failed'))).toBe(true)
+    fail = false
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect((t.conn as any).revocationPending).toBe(false)
   })
 })
 
@@ -896,7 +1003,7 @@ describe('r3912 persisted confirmation and pending save', () => {
 
     expect(unhandled).toHaveLength(0)
     expect(t.conn.state).toBe('logged_out')
-    expect((t.conn as any).cleanup).toBeNull()
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
     expect(t.lines.join('')).toContain('errType')
     expect((t.conn as any).hasSession()).toBe(false)
     for (const timer of [...t.timers]) timer.fn()
@@ -904,6 +1011,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     expect(t.sockets).toHaveLength(1)
     expect((t.conn as any).hasSession()).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect((t.conn as any).cleanup).toBeNull()
     expect(removals).toBeGreaterThanOrEqual(1)
     expect(fs.readdirSync(path.dirname(authFile(t.authDir, 'creds.json')))).toHaveLength(0)
     expect(t.sockets).toHaveLength(2)
@@ -925,9 +1033,9 @@ describe('r3912 persisted confirmation and pending save', () => {
     expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
     expect((t.conn as any).hasSession()).toBe(false)
     const before = loads
-    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
-    expect(t.sockets).toHaveLength(2)
-    expect(loads).toBeGreaterThan(before)
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('auth revocation could not be completed')
+    expect(t.sockets).toHaveLength(1)
+    expect(loads).toBe(before)
   })
 
   it('start retries a failed refused cleanup before checking for a session', async () => {
@@ -941,7 +1049,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     const socket = t.last()
     socket.open(STRANGER_PN)
     await flush(); await flush()
-    expect((t.conn as any).cleanup).toBeNull()
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
     await t.conn.start()
     expect(removals).toBeGreaterThanOrEqual(2)
     expect((t.conn as any).cleanup).toBeNull()
