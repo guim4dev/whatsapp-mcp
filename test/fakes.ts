@@ -90,7 +90,7 @@ export function deferred<T = void>() {
 }
 
 /** Fake auth loader: stores creds in <dir>/creds.json like useMultiFileAuthState does. */
-export function fakeAuth(registered: boolean) {
+export function fakeAuth(registered: boolean, beforeKeyWrite?: () => Promise<void>) {
   return async (dir: string): Promise<AuthStateLike> => {
     const file = path.join(dir, 'creds.json')
     const creds: any = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { registered }
@@ -100,6 +100,7 @@ export function fakeAuth(registered: boolean) {
       get: async (type: string, ids: string[]) =>
         Object.fromEntries(ids.map((id) => [id, fs.existsSync(keyFile(type, id)) ? JSON.parse(fs.readFileSync(keyFile(type, id), 'utf8')) : undefined])),
       set: async (data: Record<string, Record<string, unknown>>) => {
+        if (beforeKeyWrite) await beforeKeyWrite()
         for (const [type, entries] of Object.entries(data)) {
           for (const [id, value] of Object.entries(entries)) {
             if (value === null || value === undefined) fs.rmSync(keyFile(type, id), { force: true })

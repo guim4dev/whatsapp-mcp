@@ -7,7 +7,7 @@ import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string; removeAuthEntry?: (file: string) => void } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; initialize?: boolean; beforeCredsWrite?: () => Promise<void>; beforeKeyWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string; removeAuthEntry?: (file: string) => void } = {}) {
   const dir = tmpDir()
   const authDir = opts.authDir ?? path.join(dir, 'auth')
   const store = memStore()
@@ -16,11 +16,24 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
   let now = 1_700_000_000_000
   const creds = opts.creds ?? (opts.registered ? CONFIRMED_CREDS : null)
   if (creds) {
-    fs.mkdirSync(authDir, { recursive: true })
-    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify(creds))
-    if ((creds as any).account && (creds as any).me?.id) {
-      fs.writeFileSync(path.join(authDir, 'confirmed.json'), JSON.stringify({ id: (creds as any).me.id, accountHash: createHash('sha256').update(JSON.stringify((creds as any).account)).digest('hex') }))
+    if (opts.initialize !== false) {
+      const epochId = fs.existsSync(path.join(authDir, 'CURRENT'))
+        ? fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8')
+        : '1700000000000-abcdef0123456789'
+      const epochDir = path.join(authDir, 'epochs', epochId)
+      fs.mkdirSync(epochDir, { recursive: true })
+      if (!fs.existsSync(path.join(authDir, 'CURRENT'))) fs.writeFileSync(path.join(authDir, 'CURRENT'), epochId)
+      fs.writeFileSync(path.join(epochDir, 'creds.json'), JSON.stringify(creds))
+      if ((creds as any).account && (creds as any).me?.id) {
+        fs.writeFileSync(path.join(epochDir, 'confirmed.json'), JSON.stringify({ id: (creds as any).me.id, accountHash: createHash('sha256').update(JSON.stringify((creds as any).account)).digest('hex') }))
+      }
     }
+  } else if (opts.initialize !== false) {
+    const epochId = fs.existsSync(path.join(authDir, 'CURRENT'))
+      ? fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8')
+      : '1700000000000-abcdef0123456789'
+    fs.mkdirSync(path.join(authDir, 'epochs', epochId), { recursive: true })
+    if (!fs.existsSync(path.join(authDir, 'CURRENT'))) fs.writeFileSync(path.join(authDir, 'CURRENT'), epochId)
   }
   const owner = { value: opts.owner ?? true }
   const { log, lines } = captureLogger()
@@ -29,7 +42,7 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
     store,
     log,
     ownsVolume: opts.owns ?? (() => owner.value),
-    loadAuth: opts.loadAuth ?? fakeAuth(false),
+    loadAuth: opts.loadAuth ?? fakeAuth(false, opts.beforeKeyWrite),
     createSocket: (auth) => {
       if (opts.createSocket) {
         const s = opts.createSocket(auth)
@@ -57,11 +70,15 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
     now: () => now,
   })
   const credsOnDisk = () => {
-    const f = path.join(authDir, 'creds.json')
+    const f = path.join(authDir, 'epochs', fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8'), 'creds.json')
     return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null
   }
   const windowTimer = () => timers.find((x) => x.ms === LINK_WINDOW_MS)!
   return { conn, store, sockets, timers, authDir, owner, lines, credsOnDisk, windowTimer, tick: (ms: number) => (now += ms), last: () => sockets[sockets.length - 1]! }
+}
+
+function authFile(authDir: string, name: string): string {
+  return path.join(authDir, 'epochs', fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8'), name)
 }
 
 const flush = () => new Promise((r) => setImmediate(r))
@@ -158,7 +175,7 @@ describe('WhatsAppConnection', () => {
     t.last().open()
     t.last().close(Disconnect.loggedOut)
     expect(t.conn.state).toBe('logged_out')
-    expect(fs.readdirSync(t.authDir)).toHaveLength(0)
+    expect(fs.readdirSync(path.dirname(authFile(t.authDir, 'creds.json')))).toHaveLength(0)
     expect(t.timers.filter((x) => x.ms !== LINK_WINDOW_MS)).toHaveLength(0)
     expect(t.sockets).toHaveLength(1)
     expect(t.conn.socket).toBeNull()
@@ -338,7 +355,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     a.pairSuccess()
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeUndefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
     expect(t.store.getMeta('account_pn')).toBeNull()
   })
 
@@ -359,7 +376,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     a.pairSuccess()
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeUndefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
     expect(b.ended).toBe(false)
     expect(t.conn.linkWindowOpen).toBe(true)
     expect(t.sockets).toHaveLength(2)
@@ -377,7 +394,7 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     ;(t.conn as any).authorizedGen = -1
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeUndefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
   })
 
   it('T5 keeps an authorized confirmation when the window expires during its write', async () => {
@@ -393,16 +410,16 @@ describe('authorized credential persistence and pending sockets (r3903)', () => 
     ;(t.conn as any).expirePending()
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeDefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(true)
   })
 
   it('T6 discards confirmed creds without a matching authorization marker at boot', async () => {
     const t = setup({ creds: CONFIRMED_CREDS })
-    fs.rmSync(path.join(t.authDir, 'confirmed.json'))
+    fs.rmSync(authFile(t.authDir, 'confirmed.json'))
     expect((t.conn as any).hasSession()).toBe(false)
     await t.conn.start()
     expect(t.conn.state).toBe('awaiting_link')
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
   })
 
   it('confirmed session reconnect authorizes credential updates for its generation', async () => {
@@ -556,7 +573,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     t.last().creds!.account.byteField = bytes
     t.last().creds!.account.bufferField = buffer
     await flush(); await flush()
-    const persisted = JSON.parse(fs.readFileSync(path.join(authDir, 'creds.json'), 'utf8'), BufferJSON.reviver)
+    const persisted = JSON.parse(fs.readFileSync(authFile(authDir, 'creds.json'), 'utf8'), BufferJSON.reviver)
     expect(persisted.account.byteField).toEqual(Buffer.from(bytes))
     expect(persisted.account.bufferField).toEqual(buffer)
 
@@ -592,7 +609,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     await expect(t.conn.openLinkWindow()).rejects.toThrow('a confirmed link is being saved')
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeDefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(true)
     const restarted = setup({ authDir: t.authDir })
     await restarted.conn.start()
     expect(restarted.sockets).toHaveLength(1)
@@ -611,7 +628,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     socket.close(Disconnect.restartRequired)
     release(); await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeDefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(true)
     const restarted = setup({ authDir: t.authDir })
     await restarted.conn.start()
     expect(restarted.sockets).toHaveLength(1)
@@ -664,8 +681,8 @@ describe('r3912 persisted confirmation and pending save', () => {
     await started
     t.last().close(Disconnect.loggedOut)
     release(); await flush(); await flush()
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
     const restarted = setup({ authDir: t.authDir })
     await restarted.conn.start()
     expect(restarted.sockets).toHaveLength(0)
@@ -687,8 +704,8 @@ describe('r3912 persisted confirmation and pending save', () => {
     await started
     socket.open(STRANGER_PN)
     release(); await flush(); await flush()
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
     finishLogout(); await flush()
     const restarted = setup({ authDir: t.authDir })
     await restarted.conn.start()
@@ -768,7 +785,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     gates[1]!.resolve(); await flush(); await flush()
     expect(t.sockets).toHaveLength(1)
     expect(t.credsOnDisk()?.account).toBeUndefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
   })
 
@@ -785,7 +802,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     const opening = t.conn.openLinkWindow().then(() => 'opened', (err) => err.message)
     expect(await Promise.race([opening, flush().then(() => 'pending')])).toBe('a refused link is being cleaned up')
     logoutGate.resolve(); await flush(); await flush()
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
     expect(t.sockets).toHaveLength(2)
   })
@@ -811,7 +828,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     t.last().pairSuccess(OWNER_PN)
     await flush(); await flush()
     expect(t.credsOnDisk()?.account).toBeDefined()
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(true)
   })
 
   it('T27 times out a refused logout, wipes auth, and releases the link window', async () => {
@@ -822,12 +839,12 @@ describe('r3912 persisted confirmation and pending save', () => {
     socket.logoutImpl = () => new Promise<void>(() => {})
     socket.open(STRANGER_PN)
     expect(t.conn.refused).toBe('account_mismatch')
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(true)
     t.tick(LOGOUT_TIMEOUT_MS + 1)
     for (const timer of [...t.timers]) timer.fn()
     await flush(); await flush()
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
-    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'confirmed.json'))).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
   })
 
@@ -861,16 +878,16 @@ describe('r3912 persisted confirmation and pending save', () => {
 
     expect(unhandled).toHaveLength(0)
     expect(t.conn.state).toBe('logged_out')
-    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
-    expect(t.lines.join('')).toContain('refused_cleanup_failed')
+    expect((t.conn as any).cleanup).toBeNull()
+    expect(t.lines.join('')).toContain('errType')
     expect((t.conn as any).hasSession()).toBe(false)
     for (const timer of [...t.timers]) timer.fn()
     await flush(); await flush()
     expect(t.sockets).toHaveLength(1)
     expect((t.conn as any).hasSession()).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
-    expect(removals).toBeGreaterThanOrEqual(2)
-    expect(fs.readdirSync(t.authDir)).toHaveLength(0)
+    expect(removals).toBeGreaterThanOrEqual(1)
+    expect(fs.readdirSync(path.dirname(authFile(t.authDir, 'creds.json')))).toHaveLength(0)
     expect(t.sockets).toHaveLength(2)
   })
 
@@ -887,12 +904,12 @@ describe('r3912 persisted confirmation and pending save', () => {
     socket.pairSuccess(STRANGER_PN)
     socket.open(STRANGER_PN)
     await flush(); await flush()
-    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
     expect((t.conn as any).hasSession()).toBe(false)
     const before = loads
-    await expect(t.conn.openLinkWindow()).rejects.toThrow('a refused link could not be cleaned up')
-    expect(t.sockets).toHaveLength(1)
-    expect(loads).toBe(before)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect(t.sockets).toHaveLength(2)
+    expect(loads).toBeGreaterThan(before)
   })
 
   it('start retries a failed refused cleanup before checking for a session', async () => {
@@ -906,14 +923,14 @@ describe('r3912 persisted confirmation and pending save', () => {
     const socket = t.last()
     socket.open(STRANGER_PN)
     await flush(); await flush()
-    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    expect((t.conn as any).cleanup).toBeNull()
     await t.conn.start()
     expect(removals).toBeGreaterThanOrEqual(2)
     expect((t.conn as any).cleanup).toBeNull()
     expect(t.conn.refused).toBe('account_mismatch')
     expect(t.sockets).toHaveLength(1)
     expect((t.conn as any).hasSession()).toBe(false)
-    expect(fs.readdirSync(t.authDir)).toHaveLength(0)
+    expect(fs.readdirSync(path.dirname(authFile(t.authDir, 'creds.json')))).toHaveLength(0)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
     expect(t.conn.refused).toBeNull()
   })
@@ -1048,11 +1065,11 @@ describe('volume ownership (r3856 ALTA 2): no lease, no socket', () => {
     const s = t.last()
     s.open()
     t.owner.value = false
-    const before = fs.readFileSync(path.join(t.authDir, 'creds.json'), 'utf8')
+    const before = fs.readFileSync(authFile(t.authDir, 'creds.json'), 'utf8')
     s.creds!.me = { id: STRANGER_PN }
     s.emit('creds.update', s.creds)
     await flush()
-    expect(fs.readFileSync(path.join(t.authDir, 'creds.json'), 'utf8')).toBe(before)
+    expect(fs.readFileSync(authFile(t.authDir, 'creds.json'), 'utf8')).toBe(before)
     s.close(Disconnect.connectionLost)
     for (const x of [...t.timers]) x.fn()
     await flush()
@@ -1075,6 +1092,129 @@ describe('volume ownership (r3856 ALTA 2): no lease, no socket', () => {
     const t = setup({ creds: PROVISIONAL_CREDS, owner: false })
     await t.conn.start()
     expect(t.credsOnDisk()).not.toBeNull()
+  })
+})
+
+describe('r3937 credential epochs', () => {
+  it('T30 restart after refused-account cleanup failure never loads the refused epoch', async () => {
+    const authDir = path.join(tmpDir(), 'auth')
+    let failRemoval = true
+    const t = setup({ authDir, creds: CONFIRMED_CREDS, removeAuthEntry: (file) => {
+      if (failRemoval) throw new Error('synthetic remove failure')
+      fs.rmSync(file, { recursive: true, force: true })
+    } })
+    const refusedEpoch = fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8')
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const socket = t.last()
+    socket.pairSuccess(STRANGER_PN)
+    socket.open(STRANGER_PN)
+    await flush(); await flush()
+    expect(fs.existsSync(path.join(authDir, 'epochs', refusedEpoch, 'REVOKED'))).toBe(true)
+    // Simulate a pointer swap that failed after the durable tombstone was written.
+    fs.writeFileSync(path.join(authDir, 'CURRENT'), refusedEpoch)
+    const loads: string[] = []
+    const restarted = setup({ authDir, loadAuth: async (dir) => { loads.push(dir); return fakeAuth(false)(dir) } })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(0)
+    expect(loads).toHaveLength(0)
+    await restarted.conn.openLinkWindow()
+    expect(restarted.sockets).toHaveLength(1)
+    expect(loads[0]).not.toBe(authFile(authDir, 'creds.json'))
+    failRemoval = false
+  })
+
+  it('T31 relink revokes the old epoch before a failed removal can survive restart', async () => {
+    const authDir = path.join(tmpDir(), 'auth')
+    const t = setup({ authDir, creds: CONFIRMED_CREDS, removeAuthEntry: () => { throw new Error('synthetic remove failure') } })
+    await t.conn.start()
+    t.last().close(Disconnect.loggedOut)
+    await flush(); await flush()
+    const loads: string[] = []
+    const restarted = setup({ authDir, loadAuth: async (dir) => { loads.push(dir); return fakeAuth(false)(dir) } })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(0)
+    expect(loads).toHaveLength(0)
+    await restarted.conn.openLinkWindow()
+    expect(restarted.sockets).toHaveLength(1)
+  })
+
+  it('T32 lease loss during cleanup retry reports failure and retries after lease recovery', async () => {
+    let owns = true
+    let losses = 0
+    const t = setup({ owns: () => owns, removeAuthEntry: (entry) => {
+      if (losses++ < 2) { owns = false; return }
+      fs.rmSync(entry, { recursive: true, force: true })
+    } })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess(STRANGER_PN)
+    socket.open(STRANGER_PN)
+    await flush(); await flush()
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    owns = true
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('auth revocation could not be completed')
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    expect(t.sockets).toHaveLength(1)
+    owns = true
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect((t.conn as any).cleanup).toBeNull()
+    expect(t.sockets).toHaveLength(2)
+  })
+
+  it('T33 a delayed confirmed creds writer remains bound to the revoked epoch', async () => {
+    const gate = deferred<void>()
+    const entered = deferred<void>()
+    const t = setup({ beforeCredsWrite: async () => { entered.resolve(); await gate.promise } })
+    await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess()
+    await entered.promise
+    const oldEpoch = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    socket.close(Disconnect.loggedOut)
+    gate.resolve()
+    await flush(); await flush()
+    const newEpoch = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    expect(newEpoch).not.toBe(oldEpoch)
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', newEpoch, 'creds.json'))).toBe(false)
+    const restarted = setup({ authDir: t.authDir })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(0)
+  })
+
+  it('T34 delayed key writes cannot land in the new epoch', async () => {
+    const gate = deferred<void>()
+    const entered = deferred<void>()
+    const t = setup({ beforeKeyWrite: async () => { entered.resolve(); await gate.promise } })
+    await t.conn.openLinkWindow()
+    const socket = t.last()
+    const keyWrite = socket.keys!.set({ session: { late: { value: 'synthetic' } } })
+    await entered.promise
+    const oldEpoch = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    socket.close(Disconnect.loggedOut)
+    const newEpoch = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    gate.resolve()
+    await keyWrite
+    expect(newEpoch).not.toBe(oldEpoch)
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', newEpoch, 'session-late.json'))).toBe(false)
+    const restarted = setup({ authDir: t.authDir })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(0)
+  })
+
+  it('T35 legacy root credentials without CURRENT are garbage and never load', async () => {
+    const authDir = path.join(tmpDir(), 'auth')
+    fs.mkdirSync(authDir, { recursive: true })
+    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify(CONFIRMED_CREDS))
+    fs.writeFileSync(path.join(authDir, 'confirmed.json'), JSON.stringify({ id: OWNER_PN, accountHash: 'old' }))
+    let loadedDir = ''
+    const t = setup({ authDir, initialize: false, loadAuth: async (dir) => { loadedDir = dir; return fakeAuth(false)(dir) } })
+    await t.conn.start()
+    expect(t.sockets).toHaveLength(0)
+    expect(loadedDir).toBe('')
+    expect(fs.existsSync(path.join(authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(path.join(authDir, 'confirmed.json'))).toBe(false)
   })
 })
 
@@ -1125,14 +1265,14 @@ describe('r3862: deadline on the confirmation itself, and key files under the le
     const s = t.last()
     s.open()
     await s.keys!.set({ session: { x: { v: 1 } } })
-    expect(fs.existsSync(path.join(dir, 'auth', 'session-x.json'))).toBe(true)
+    expect(fs.existsSync(authFile(path.join(dir, 'auth'), 'session-x.json'))).toBe(true)
     clock += 31_000
     expect(b.acquireLease('B', clock, 30_000)).toBe(true) // B takes over the stale lease
     await expect(s.keys!.set({ session: { y: { v: 2 } } })).rejects.toBeInstanceOf(NotOwnerError)
     await expect(s.keys!.set({ session: { x: null } })).rejects.toBeInstanceOf(NotOwnerError)
     await expect(s.keys!.get('session', ['x'])).rejects.toBeInstanceOf(NotOwnerError)
-    expect(fs.existsSync(path.join(dir, 'auth', 'session-y.json'))).toBe(false)
-    expect(fs.existsSync(path.join(dir, 'auth', 'session-x.json'))).toBe(true)
+    expect(fs.existsSync(authFile(path.join(dir, 'auth'), 'session-y.json'))).toBe(false)
+    expect(fs.existsSync(authFile(path.join(dir, 'auth'), 'session-x.json'))).toBe(true)
     a.close()
     b.close()
   })
@@ -1147,8 +1287,8 @@ describe('r3862: deadline on the confirmation itself, and key files under the le
     await flush()
     expect(t.sockets).toHaveLength(2)
     await expect(old.keys!.set({ session: { z: { v: 3 } } })).rejects.toBeInstanceOf(NotOwnerError)
-    expect(fs.existsSync(path.join(t.authDir, 'session-z.json'))).toBe(false)
+    expect(fs.existsSync(authFile(t.authDir, 'session-z.json'))).toBe(false)
     await t.last().keys!.set({ session: { z: { v: 3 } } })
-    expect(fs.existsSync(path.join(t.authDir, 'session-z.json'))).toBe(true)
+    expect(fs.existsSync(authFile(t.authDir, 'session-z.json'))).toBe(true)
   })
 })

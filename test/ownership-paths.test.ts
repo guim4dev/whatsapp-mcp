@@ -15,7 +15,8 @@ const SINKS: Record<string, RegExp> = {
   useMultiFileAuthState: /\buseMultiFileAuthState\(/,
   loadAuth: /\bdeps\.loadAuth\(/,
   createSocket: /\bdeps\.createSocket\(/,
-  credsWriter: /renameSync\(tmp, file\)/,
+  credsWriter: /atomicWrite\(file, snapshot\)/,
+  authPointer: /atomicWrite\(path\.join\(this\.deps\.authDir, 'CURRENT'\)/,
   rmSync: /\brmSync\(|\bunlinkSync\(|\brmdirSync\(/,
   connect: /\bthis\.connect\(\)/,
   openSocket: /\bthis\.openSocket\(/,
@@ -30,13 +31,15 @@ const EXPECTED = [
   'mcp/tools.ts :: <top> :: sockSend',
   'wa/connection.ts :: doConnect :: openSocket',
   'wa/connection.ts :: doConnect :: credsWriter',
+  'wa/connection.ts :: wipeAuth :: authPointer',
+  'wa/connection.ts :: collectOldEpochs :: rmSync',
+  'wa/connection.ts :: removeLegacyAuthFiles :: rmSync',
   'wa/connection.ts :: openLinkWindow :: connect',
   'wa/connection.ts :: openSocket :: createSocket',
   'wa/connection.ts :: openSocket :: loadAuth',
   'wa/connection.ts :: requestPairingCode :: sockPairing',
   'wa/connection.ts :: schedule :: connect',
   'wa/connection.ts :: start :: connect',
-  'wa/connection.ts :: wipeAuth :: rmSync',
 ].sort()
 
 function files(dir: string): string[] {
@@ -85,7 +88,7 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
 
   it('the socket gets the auth state ONLY through guardAuth (key reads/writes need the lease and the generation)', () => {
     const b = body('wa/connection.ts', 'openSocket')
-    expect(b).toContain('this.deps.createSocket(guardAuth(auth, current))')
+    expect(b).toMatch(/this\.deps\.createSocket\(guardAuth\(auth, current,/)
     expect(b).not.toMatch(/createSocket\(auth\.state\)/)
     const src = fs.readFileSync(path.join(SRC, 'wa/connection.ts'), 'utf8')
     const g = src.slice(src.indexOf('export function guardAuth'), src.indexOf('export const LINK_WINDOW_MS'))
@@ -107,7 +110,7 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
     const b = body('wa/connection.ts', 'doConnect')
     const writer = b.slice(b.indexOf('writeTask = writes.then'), b.indexOf("sock.ev.on('connection.update'"))
     const ownershipGuard = writer.indexOf('if (!this.deps.ownsVolume()) return')
-    const credsWrite = writer.indexOf('fs.renameSync(tmp, file)')
+    const credsWrite = writer.indexOf('atomicWrite(file, snapshot)')
     expect(ownershipGuard).toBeGreaterThanOrEqual(0)
     expect(ownershipGuard).toBeLessThan(credsWrite)
     expect(writer).toMatch(/if \(pending !== authorizedSave \|\| !pending \|\| pending\.revoked \|\| pending\.failed \|\| this\.authorizedGen !== gen\) return/)

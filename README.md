@@ -54,14 +54,21 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
   celular. Só o `pair-success` (identidade do aparelho assinada) torna a sessão confirmada. Se a janela vence,
   ou o processo reinicia, sem confirmação, o servidor fecha o socket e apaga esses dados provisórios.
 - **Conta fixada.** A primeira conta vinculada fica gravada no banco. Se outra conta for vinculada, o servidor a
-  desconecta, apaga a sessão e não grava nada dela.
+  desconecta, revoga a época ativa e não grava nada dela. A sessão usa `/data/auth/epochs/<id>`; `CURRENT` aponta
+  para a época ativa. A revogação grava `REVOKED` antes de trocar `CURRENT`. Falhas ao remover épocas antigas
+  deixam lixo inacessível e geram `auth_gc_failed`.
+- **Volume de autenticação sem escrita.** Se o volume não aceitar nem o marcador `REVOKED` nem a troca atômica de
+  `CURRENT`, o processo bloqueia novas conexões e registra `auth_revoke_failed`. Ele tenta revogar de novo no
+  próximo início ou na abertura de uma janela. Se o volume continuar sem escrita e o processo reiniciar, o ponteiro
+  antigo pode continuar apontando para a sessão anterior; restaure a escrita do volume antes de reiniciar.
 - **Logs** só com código de evento e campos permitidos: sem corpo de mensagem, nome, número (nem parcial),
   JID, QR, código de pareamento, cabeçalho ou token. O log do Baileys vira só uma linha com o tipo do erro.
 - **Saída do processo fechada.** Dependências escrevem direto no console (o libsignal imprime a sessão inteira,
   com chaves, ao girar sessão). No boot, antes de qualquer dependência, `src/quiet.ts` troca todo `console.*`,
   `process.stdout.write`, `process.stderr.write` e o aviso padrão do Node por um contador. Só o nosso logger
   escreve (direto no descritor 1). O log mostra `stray_output` com o tipo e a contagem, nunca o conteúdo.
-- **Arquivos:** processo com `umask 077`; sessão em `/data/auth` (700), banco 600; usuário não root na imagem.
+- **Arquivos:** processo com `umask 077`; épocas em `/data/auth/epochs` (700), arquivos de sessão 600, banco 600;
+  usuário não root na imagem.
 
 ### Envio
 
