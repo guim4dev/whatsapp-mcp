@@ -102,7 +102,8 @@ export type ConnectionDeps = {
  * Wraps the auth state handed to the socket: Baileys writes and deletes key files through keys.set
  * (socket.js:776 and the signal store) outside creds.update. Every key read/write/clear requires the lease
  * AND the socket's generation; a socket of an older generation or of an instance that lost the lease cannot
- * touch the session files.
+ * touch the session files. A failed key write is dropped and logged only once it is no longer allowed;
+ * while it is still allowed (ENOSPC, EIO) the error reaches Baileys.
  */
 export function guardAuth(auth: AuthStateLike, allowed: () => boolean, onKeyWriteError?: (err: unknown) => void): AuthStateLike['state'] {
   const keys = auth.state.keys ?? {}
@@ -117,6 +118,7 @@ export function guardAuth(auth: AuthStateLike, allowed: () => boolean, onKeyWrit
     set: async (data: unknown) => {
       check()
       try { return await keys.set(data) } catch (err) {
+        if (allowed()) throw err
         onKeyWriteError?.(err)
       }
     },
