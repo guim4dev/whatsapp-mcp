@@ -244,25 +244,43 @@ export class WhatsAppConnection {
     return id
   }
 
-  /** Resolve CURRENT once per operation. Revoked or missing pointers always move to an empty epoch. */
-  private currentEpochDir(): string {
-    fs.mkdirSync(path.join(this.deps.authDir, 'epochs'), { recursive: true, mode: 0o700 })
-    const pointer = path.join(this.deps.authDir, 'CURRENT')
+  /** Read only. The active epoch dir, or null when CURRENT is missing, invalid, points to nothing, or is revoked. */
+  private activeEpochDir(): string | null {
     let id = ''
-    try { id = fs.readFileSync(pointer, 'utf8').trim() } catch { /* initialize below */ }
-    if (!/^[0-9]+-[a-f0-9]{16}$/.test(id) || !fs.existsSync(path.join(this.deps.authDir, 'epochs', id)) || fs.existsSync(path.join(this.deps.authDir, 'epochs', id, 'REVOKED'))) {
-      const next = this.createEpoch()
-      atomicWrite(pointer, next)
-      id = next
+    try { id = fs.readFileSync(path.join(this.deps.authDir, 'CURRENT'), 'utf8').trim() } catch { return null }
+    if (!/^[0-9]+-[a-f0-9]{16}$/.test(id)) return null
+    const dir = path.join(this.deps.authDir, 'epochs', id)
+    if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, 'REVOKED'))) return null
+    return dir
+  }
+
+  /**
+   * Owner only. Returns the active epoch dir. When none is usable, points CURRENT at a new empty epoch.
+   * Then removes legacy root files and every other epoch. Throws NotOwnerError as soon as the lease is lost.
+   */
+  private ensureEpochDir(): string {
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    const active = this.activeEpochDir()
+    if (active) {
+      this.removeLegacyAuthFiles()
+      this.collectOldEpochs(path.basename(active))
+      if (!this.deps.ownsVolume()) throw new NotOwnerError()
+      return active
     }
+    const id = this.createEpoch()
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    atomicWrite(path.join(this.deps.authDir, 'CURRENT'), id)
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
     this.removeLegacyAuthFiles()
     this.collectOldEpochs(id)
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
     return path.join(this.deps.authDir, 'epochs', id)
   }
 
   private removeLegacyAuthFiles(): void {
     for (const name of fs.readdirSync(this.deps.authDir)) {
       if (name === 'CURRENT' || name === 'epochs') continue
+      if (!this.deps.ownsVolume()) throw new NotOwnerError()
       const entry = path.join(this.deps.authDir, name)
       try {
         if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
@@ -277,6 +295,7 @@ export class WhatsAppConnection {
     const epochsDir = path.join(this.deps.authDir, 'epochs')
     for (const id of fs.readdirSync(epochsDir)) {
       if (id === activeId) continue
+      if (!this.deps.ownsVolume()) throw new NotOwnerError()
       const entry = path.join(epochsDir, id)
       try {
         if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
@@ -288,7 +307,9 @@ export class WhatsAppConnection {
   }
 
   private savedStatus(): SessionStatus {
-    const f = path.join(this.currentEpochDir(), 'creds.json')
+    const dir = this.activeEpochDir()
+    if (!dir) return 'none'
+    const f = path.join(dir, 'creds.json')
     if (!fs.existsSync(f)) return 'none'
     try {
       return sessionStatus(JSON.parse(fs.readFileSync(f, 'utf8')))
@@ -298,7 +319,8 @@ export class WhatsAppConnection {
   }
 
   private confirmedMarkerMatches(): boolean {
-    return this.confirmedMarkerMatchesAt(this.currentEpochDir())
+    const dir = this.activeEpochDir()
+    return dir !== null && this.confirmedMarkerMatchesAt(dir)
   }
 
   private confirmedMarkerMatchesAt(dir: string): boolean {
@@ -369,6 +391,13 @@ export class WhatsAppConnection {
         return
       }
     }
+    try {
+      this.ensureEpochDir()
+    } catch (err) {
+      if (!(err instanceof NotOwnerError)) throw err
+      this.deps.log.info({ state: this.state }, 'lease_waiting')
+      return
+    }
     fs.mkdirSync(this.deps.authDir, { recursive: true, mode: 0o700 })
     fs.chmodSync(this.deps.authDir, 0o700)
     // A restart ends any window: provisional creds left by it are not a session.
@@ -426,7 +455,7 @@ export class WhatsAppConnection {
     const current = () => gen === this.generation && !this.stopped && !this.revocationPending && this.deps.ownsVolume()
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
     if (this.revocationPending) throw new LinkError('auth revocation could not be completed')
-    const epochDir = this.currentEpochDir()
+    const epochDir = this.ensureEpochDir()
     const auth = await this.deps.loadAuth(epochDir)
     if (!current()) return null
     const sock = await this.deps.createSocket(guardAuth(auth, current, (err) => this.deps.log.warn({ err }, 'auth_key_write_failed')))
@@ -828,7 +857,13 @@ export class WhatsAppConnection {
     if (cleanupGen !== undefined && ((this.pendingSave && this.pendingSave.gen > cleanupGen) || this.persistedConfirmedGen > cleanupGen)) return false
     this.revocationPending = true
     this.revokePendingSave()
-    const oldDir = this.currentEpochDir()
+    let oldDir: string
+    try {
+      oldDir = this.ensureEpochDir()
+    } catch (err) {
+      if (err instanceof NotOwnerError) return false
+      throw err
+    }
     let markerWritten = false
     try {
       if (!this.deps.ownsVolume()) return false
@@ -836,6 +871,10 @@ export class WhatsAppConnection {
       markerWritten = true
     } catch (err) {
       this.deps.log.error({ err }, 'auth_revoke_failed')
+    }
+    if (!this.deps.ownsVolume()) {
+      this.revocationPending = true
+      return false
     }
     const newId = this.createEpoch()
     try {

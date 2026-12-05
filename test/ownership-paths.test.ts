@@ -30,6 +30,7 @@ const EXPECTED = [
   'index.ts :: <top> :: useMultiFileAuthState',
   'mcp/tools.ts :: <top> :: sockSend',
   'wa/connection.ts :: doConnect :: openSocket',
+  'wa/connection.ts :: ensureEpochDir :: authPointer',
   'wa/connection.ts :: doConnect :: credsWriter',
   'wa/connection.ts :: wipeAuth :: authPointer',
   'wa/connection.ts :: collectOldEpochs :: rmSync',
