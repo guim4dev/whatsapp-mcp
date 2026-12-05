@@ -168,7 +168,7 @@ export class WhatsAppConnection {
   private connecting: Promise<void> | null = null
   private connectingGeneration = -1
   private authorizedGen = -1
-  private readonly pendingConfirmedWrites = new Set<number>()
+  private pendingSave: { gen: number; revoked: boolean; done: Promise<void> } | null = null
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
@@ -242,7 +242,12 @@ export class WhatsAppConnection {
 
   /** Only a CONFIRMED pairing is a session. */
   private hasSession(): boolean {
-    return (this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()) || (this.authorizedGen === this.generation && this.confirmedGen === this.generation)
+    return (this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()) || (this.pendingSave !== null && !this.pendingSave.revoked)
+  }
+
+  private revokePendingSave(): void {
+    if (this.pendingSave) this.pendingSave.revoked = true
+    this.pendingSave = null
   }
 
   /** Wipes creds that never became a session. Owner only. */
@@ -281,6 +286,11 @@ export class WhatsAppConnection {
       if (previous) {
         await previous.catch((err) => this.deps.log.warn({ err }, 'stale_connect_failed'))
         if (gen !== this.generation) return
+      }
+      const pending = this.pendingSave
+      if (pending) {
+        await pending.done
+        if (pending.revoked || !this.hasSession() || this.stopped || gen !== this.generation) return
       }
       return this.doConnect()
     })().finally(() => {
@@ -333,6 +343,15 @@ export class WhatsAppConnection {
     this.creds = auth.state.creds
     const live = () => sock === this.sock && gen === this.generation
     let writes = Promise.resolve()
+    let finishPendingSave: (() => void) | null = null
+    let authorizedSave: { gen: number; revoked: boolean; done: Promise<void> } | null = null
+    const beginPendingSave = () => {
+      let finish!: () => void
+      const done = new Promise<void>((resolve) => { finish = resolve })
+      authorizedSave = { gen, revoked: false, done }
+      finishPendingSave = finish
+      this.pendingSave = authorizedSave
+    }
     sock.ev.on('creds.update', () => {
       // Never write creds of a dead, refused or foreign-owned socket, nor provisional creds outside a window.
       if (!live() || this.refused || !this.deps.ownsVolume()) return
@@ -346,20 +365,20 @@ export class WhatsAppConnection {
         }
         this.confirmedGen = gen
         this.authorizedGen = gen
-        this.pendingConfirmedWrites.add(gen)
+        beginPendingSave()
         this.state = 'connecting'
       }
       if (status !== 'confirmed' && !this.linkWindowOpen) return
-      writes = writes.then(async () => {
+      if (status === 'confirmed' && (!this.pendingSave || this.pendingSave.gen !== gen)) beginPendingSave()
+      const saveForWrite = status === 'confirmed' ? authorizedSave : null
+      let writeTask!: Promise<void>
+      writeTask = writes.then(async () => {
         if (this.deps.beforeCredsWrite) await this.deps.beforeCredsWrite()
         if (!this.deps.ownsVolume()) return
         const writeStatus = sessionStatus(auth.state.creds)
         if (writeStatus === 'confirmed') {
-          if (this.authorizedGen !== gen) {
-            if (!live()) return
-            this.expirePending()
-            return
-          }
+          const pending = this.pendingSave
+          if (pending !== authorizedSave || !pending || pending.revoked || this.authorizedGen !== gen) return
         } else {
           if (!live() || !this.linkWindowOpen) return
         }
@@ -370,14 +389,13 @@ export class WhatsAppConnection {
         fs.writeFileSync(tmp, snapshot, { mode: 0o600 })
         fs.chmodSync(tmp, 0o600)
         fs.renameSync(tmp, file)
-        if (writeStatus === 'confirmed' && this.authorizedGen === gen) {
+        if (writeStatus === 'confirmed' && this.pendingSave === authorizedSave && !authorizedSave?.revoked) {
           const persistedCreds = JSON.parse(snapshot)
           const accountHash = createHash('sha256').update(JSON.stringify(persistedCreds.account)).digest('hex')
           const marker = JSON.stringify({ id: auth.state.creds.me?.id, accountHash })
           const markerTmp = `${path.join(this.deps.authDir, 'confirmed.json')}.${process.pid}.${gen}.tmp`
           fs.writeFileSync(markerTmp, marker, { mode: 0o600 })
           fs.renameSync(markerTmp, path.join(this.deps.authDir, 'confirmed.json'))
-          this.pendingConfirmedWrites.delete(gen)
         }
       }).catch((err) => {
         this.deps.log.error({ err }, 'creds_save_failed')
@@ -389,8 +407,13 @@ export class WhatsAppConnection {
           if (this.state !== 'logged_out') this.state = 'awaiting_link'
         }
       }).finally(() => {
-        this.pendingConfirmedWrites.delete(gen)
+        if (saveForWrite && writes === writeTask && this.pendingSave === saveForWrite) {
+          this.pendingSave = null
+          finishPendingSave?.()
+          finishPendingSave = null
+        }
       })
+      writes = writeTask
     })
     sock.ev.on('connection.update', (u: any) => {
       if (live()) this.onConnectionUpdate(sock, gen, u)
@@ -414,7 +437,7 @@ export class WhatsAppConnection {
   /** Opens a link window: starts a socket so WhatsApp hands us a QR / accepts a pairing code. */
   async openLinkWindow(): Promise<void> {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
-    if (this.pendingConfirmedWrites.has(this.generation) && this.authorizedGen === this.generation) throw new LinkError('a confirmed link is being saved')
+    if (this.pendingSave && !this.pendingSave.revoked) throw new LinkError('a confirmed link is being saved')
     if (this.state === 'open') throw new LinkError('already linked')
     if (this.linkWindowOpen) throw new LinkError('a link window is already open')
     if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
@@ -508,6 +531,7 @@ export class WhatsAppConnection {
   }
 
   private refuse(sock: SocketLike, evt: 'account_mismatch' | 'identity_missing' | 'pairing_unconfirmed'): void {
+    this.revokePendingSave()
     this.buffer = [] // events of an unverified identity are discarded unseen
     this.generation++
     this.sock = null
@@ -641,6 +665,7 @@ export class WhatsAppConnection {
   /** Removes the session files. Only when WhatsApp says the device was logged out, or a foreign account linked. */
   private wipeAuth(): void {
     if (!this.deps.ownsVolume()) return
+    this.revokePendingSave()
     const dir = this.deps.authDir
     if (!fs.existsSync(dir)) return
     for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true })

@@ -105,12 +105,12 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
 
   it('creds are saved only while this instance owns the volume', () => {
     const b = body('wa/connection.ts', 'doConnect')
-    const writer = b.slice(b.indexOf('writes = writes.then'), b.indexOf("sock.ev.on('connection.update'"))
+    const writer = b.slice(b.indexOf('writeTask = writes.then'), b.indexOf("sock.ev.on('connection.update'"))
     const ownershipGuard = writer.indexOf('if (!this.deps.ownsVolume()) return')
     const credsWrite = writer.indexOf('fs.renameSync(tmp, file)')
     expect(ownershipGuard).toBeGreaterThanOrEqual(0)
     expect(ownershipGuard).toBeLessThan(credsWrite)
-    expect(writer).toMatch(/if \(this\.authorizedGen !== gen\) \{\s*if \(!live\(\)\) return/)
+    expect(writer).toMatch(/if \(pending !== authorizedSave \|\| !pending \|\| pending\.revoked \|\| this\.authorizedGen !== gen\) return/)
     expect(writer).toMatch(/else \{\s*if \(!live\(\) \|\| !this\.linkWindowOpen\) return/)
   })
 

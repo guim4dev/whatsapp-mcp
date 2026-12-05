@@ -619,9 +619,76 @@ describe('r3912 persisted confirmation and pending save', () => {
     t.last().pairSuccess()
     await flush(); await flush()
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
-    expect((t.conn as any).pendingConfirmedWrites.size).toBe(0)
+    expect((t.conn as any).pendingSave).toBeNull()
     expect(t.lines.some((line) => line.includes('creds_save_failed'))).toBe(true)
     expect(t.conn.linkWindowOpen).toBe(true)
+  })
+
+  it('T19 waits for a pending confirmed write before reconnecting after 515', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const oldSocket = t.last()
+    oldSocket.pairSuccess()
+    await started
+    oldSocket.close(Disconnect.restartRequired)
+    t.tick(LINK_WINDOW_MS + 1)
+    for (const timer of [...t.timers]) timer.fn()
+    await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('a confirmed link is being saved')
+    release(); await flush(); await flush(); await flush()
+    expect(t.sockets).toHaveLength(2)
+    expect(t.last().creds?.account).toBeDefined()
+    expect((t.conn as any).sock).toBe(t.last())
+    expect(t.conn.state).toBe('connecting')
+    t.last().open()
+    expect(t.conn.socket).toBe(t.last())
+  })
+
+  it('T20 logout revokes a queued confirmed write before wiping auth', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    t.last().pairSuccess()
+    await started
+    t.last().close(Disconnect.loggedOut)
+    release(); await flush(); await flush()
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    const restarted = setup({ authDir: t.authDir })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(0)
+  })
+
+  it('T21 account refusal revokes a queued confirmed write before wiping auth', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    let finishLogout!: () => void
+    const logoutGate = new Promise<void>((resolve) => { finishLogout = resolve })
+    socket.logoutImpl = () => logoutGate
+    socket.pairSuccess(STRANGER_PN)
+    await started
+    socket.open(STRANGER_PN)
+    release(); await flush(); await flush()
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    finishLogout(); await flush()
+    const restarted = setup({ authDir: t.authDir })
+    await restarted.conn.start()
+    expect(restarted.sockets).toHaveLength(0)
   })
 })
 
