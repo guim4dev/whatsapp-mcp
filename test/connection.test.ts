@@ -77,6 +77,22 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
   return { conn, store, sockets, timers, authDir, owner, lines, credsOnDisk, windowTimer, tick: (ms: number) => (now += ms), last: () => sockets[sockets.length - 1]! }
 }
 
+/** Every entry under root with its type, mtime, size and content hash. Compared before and after a call. */
+function volumeSnapshot(root: string): string {
+  const out: string[] = [`. dir mtime=${fs.statSync(root).mtimeMs}`]
+  const walk = (dir: string) => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const p = path.join(dir, name)
+      const st = fs.lstatSync(p)
+      const hash = st.isFile() ? createHash('sha256').update(fs.readFileSync(p)).digest('hex') : '-'
+      out.push(`${path.relative(root, p)} ${st.isDirectory() ? 'dir' : 'file'} mtime=${st.mtimeMs} size=${st.size} sha256=${hash}`)
+      if (st.isDirectory()) walk(p)
+    }
+  }
+  walk(root)
+  return out.join('\n')
+}
+
 function authFile(authDir: string, name: string): string {
   return path.join(authDir, 'epochs', fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8'), name)
 }
@@ -1248,6 +1264,43 @@ describe('r3937 credential epochs', () => {
     expect(loadedDir).toBe('')
     expect(fs.existsSync(path.join(authDir, 'creds.json'))).toBe(false)
     expect(fs.existsSync(path.join(authDir, 'confirmed.json'))).toBe(false)
+  })
+
+  it('T36 an instance without the lease never writes or deletes the volume, even when it reads the state', async () => {
+    const authDir = path.join(tmpDir(), 'auth')
+    const revoked = '1700000000000-aaaaaaaaaaaaaaaa'
+    const old = '1700000000001-bbbbbbbbbbbbbbbb'
+    fs.mkdirSync(path.join(authDir, 'epochs', revoked), { recursive: true })
+    fs.writeFileSync(path.join(authDir, 'epochs', revoked, 'creds.json'), JSON.stringify(CONFIRMED_CREDS))
+    fs.writeFileSync(path.join(authDir, 'epochs', revoked, 'REVOKED'), 'revoked')
+    fs.mkdirSync(path.join(authDir, 'epochs', old), { recursive: true })
+    fs.writeFileSync(path.join(authDir, 'epochs', old, 'session-x.json'), '{}')
+    fs.writeFileSync(path.join(authDir, 'CURRENT'), revoked)
+    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify(CONFIRMED_CREDS))
+    const before = volumeSnapshot(authDir)
+    const t = setup({ authDir, owner: false, initialize: false })
+    await t.conn.start()
+    await expect(t.conn.openLinkWindow()).rejects.toBeInstanceOf(NotOwnerError)
+    const state = t.conn as any
+    expect(() => state.savedStatus()).not.toThrow()
+    expect(state.savedStatus()).toBe('none')
+    expect(state.confirmedMarkerMatches()).toBe(false)
+    expect(state.hasSession()).toBe(false)
+    t.conn.closeLinkWindow('expired')
+    expect(t.sockets).toHaveLength(0)
+    expect(volumeSnapshot(authDir)).toBe(before)
+  })
+
+  it('T36b a window timer that fires after the lease is lost never writes or deletes the volume', async () => {
+    const authDir = path.join(tmpDir(), 'auth')
+    let owned = true
+    const t = setup({ authDir, owns: () => owned, initialize: false })
+    await t.conn.openLinkWindow()
+    owned = false
+    fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify(CONFIRMED_CREDS))
+    const before = volumeSnapshot(authDir)
+    t.windowTimer().fn()
+    expect(volumeSnapshot(authDir)).toBe(before)
   })
 })
 
