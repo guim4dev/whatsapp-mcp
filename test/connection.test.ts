@@ -186,6 +186,9 @@ describe('WhatsAppConnection', () => {
     expect(t.store.counts().messages).toBe(0)
     await flush()
     expect(s.loggedOut).toBe(true)
+    expect(t.conn.refused).toBe('account_mismatch')
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect(t.conn.refused).toBeNull()
   })
 
   it('events of a stale socket are ignored', async () => {
@@ -907,10 +910,12 @@ describe('r3912 persisted confirmation and pending save', () => {
     await t.conn.start()
     expect(removals).toBeGreaterThanOrEqual(2)
     expect((t.conn as any).cleanup).toBeNull()
-    expect(t.conn.refused).toBeNull()
+    expect(t.conn.refused).toBe('account_mismatch')
     expect(t.sockets).toHaveLength(1)
     expect((t.conn as any).hasSession()).toBe(false)
     expect(fs.readdirSync(t.authDir)).toHaveLength(0)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect(t.conn.refused).toBeNull()
   })
 })
 

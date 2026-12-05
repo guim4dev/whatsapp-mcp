@@ -255,7 +255,6 @@ export class WhatsAppConnection {
     try {
       this.wipeAuth(cleanup.gen)
       if (this.cleanup === cleanup) this.cleanup = null
-      this.refused = null
       return true
     } catch (err) {
       this.deps.log.error({ err }, 'refused_cleanup_failed')
@@ -637,7 +636,6 @@ export class WhatsAppConnection {
           }
           try {
             this.wipeAuth(gen)
-            this.refused = null
             if (this.cleanup === cleanup) this.cleanup = null
           } catch (err) {
             cleanup.failed = true
