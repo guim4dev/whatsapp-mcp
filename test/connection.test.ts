@@ -215,15 +215,21 @@ describe('r3958: auth revocation tolerates a read-only volume', () => {
     expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
   })
 
-  it('T44 filesystem garbage collection failure keeps revocation pending and retries', async () => {
-    let fail = true
-    const t = await confirmedConnectionWithGcFailure(() => fail)
+  it('T44 garbage collection failure does not block the new active epoch or link window', async () => {
+    const t = await confirmedConnectionWithGcFailure(() => true)
+    const oldEpoch = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
     expect(() => t.last().close(Disconnect.loggedOut)).not.toThrow()
-    expect((t.conn as any).revocationPending).toBe(true)
-    expect(t.lines.some((line) => line.includes('auth_revoke_failed'))).toBe(true)
-    fail = false
+    expect((t.conn as any).revocationPending).toBe(false)
+    expect(t.lines.some((line) => line.includes('auth_gc_failed'))).toBe(true)
+    expect(t.lines.some((line) => line.includes('auth_revoke_failed'))).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
     expect((t.conn as any).revocationPending).toBe(false)
+    const current = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    expect(current).not.toBe(oldEpoch)
+    expect((t.conn as any).activeEpochDir()).toBe(path.join(t.authDir, 'epochs', current))
+    expect((t.conn as any).savedStatus()).toBe('none')
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', oldEpoch, 'REVOKED'))).toBe(true)
+    expect(t.conn.linkWindowOpen).toBe(true)
   })
 })
 
@@ -1003,7 +1009,7 @@ describe('r3912 persisted confirmation and pending save', () => {
 
     expect(unhandled).toHaveLength(0)
     expect(t.conn.state).toBe('logged_out')
-    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    expect((t.conn as any).cleanup).toBeNull()
     expect(t.lines.join('')).toContain('errType')
     expect((t.conn as any).hasSession()).toBe(false)
     for (const timer of [...t.timers]) timer.fn()
@@ -1033,9 +1039,9 @@ describe('r3912 persisted confirmation and pending save', () => {
     expect(fs.existsSync(authFile(t.authDir, 'creds.json'))).toBe(false)
     expect((t.conn as any).hasSession()).toBe(false)
     const before = loads
-    await expect(t.conn.openLinkWindow()).rejects.toThrow('auth revocation could not be completed')
-    expect(t.sockets).toHaveLength(1)
-    expect(loads).toBe(before)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect(t.sockets).toHaveLength(2)
+    expect(loads).toBeGreaterThan(before)
   })
 
   it('start retries a failed refused cleanup before checking for a session', async () => {
@@ -1049,7 +1055,7 @@ describe('r3912 persisted confirmation and pending save', () => {
     const socket = t.last()
     socket.open(STRANGER_PN)
     await flush(); await flush()
-    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    expect((t.conn as any).cleanup).toBeNull()
     await t.conn.start()
     expect(removals).toBeGreaterThanOrEqual(2)
     expect((t.conn as any).cleanup).toBeNull()
