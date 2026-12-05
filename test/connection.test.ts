@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { Disconnect, LINK_WINDOW_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
-import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
+import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
 
 function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string } = {}) {
   const dir = tmpDir()
@@ -713,6 +713,101 @@ describe('r3912 persisted confirmation and pending save', () => {
     release(); await flush(); await flush()
     expect(result).toBe('opened')
     expect(t.sockets).toHaveLength(2)
+  })
+
+  it('T23 waits for every confirmed write before reconnecting after 515', async () => {
+    const gates = [deferred<void>(), deferred<void>()]
+    const started = [deferred<void>(), deferred<void>()]
+    let writeCount = 0
+    const t = setup({ beforeCredsWrite: async () => {
+      const index = writeCount++
+      started[index]!.resolve()
+      await gates[index]!.promise
+    } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess()
+    await started[0]!.promise
+    socket.pairSuccess()
+    socket.close(Disconnect.restartRequired)
+    for (const timer of [...t.timers]) timer.fn()
+    gates[0]!.resolve(); await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    await started[1]!.promise
+    gates[1]!.resolve(); await flush(); await flush(); await flush()
+    expect(t.sockets).toHaveLength(2)
+    expect(t.last().creds?.account).toBeDefined()
+  })
+
+  it('T24 a failed confirmed write prevents reconnect and releases the link window', async () => {
+    const gates = [deferred<void>(), deferred<void>()]
+    const firstStarted = deferred<void>()
+    let count = 0
+    const t = setup({ beforeCredsWrite: async () => {
+      const index = count++
+      if (index === 0) firstStarted.resolve()
+      if (index === 0) await gates[index]!.promise
+      else await gates[index]!.promise
+    } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess()
+    await firstStarted.promise
+    expect((t.conn as any).hasSession()).toBe(false)
+    socket.pairSuccess()
+    socket.close(Disconnect.restartRequired)
+    gates[0]!.reject(new Error('synthetic first write failure')); await flush(); await flush()
+    for (const timer of [...t.timers]) timer.fn()
+    await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    expect(t.conn.state).toBe('awaiting_link')
+    gates[1]!.resolve(); await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    expect(t.credsOnDisk()?.account).toBeUndefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+  })
+
+  it('T25 blocks a new link while a refused account cleanup is pending', async () => {
+    const t = setup()
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess(STRANGER_PN)
+    const logoutGate = deferred<void>()
+    socket.logoutImpl = () => logoutGate.promise
+    socket.open(STRANGER_PN)
+    expect(t.conn.refused).toBe('account_mismatch')
+    const opening = t.conn.openLinkWindow().then(() => 'opened', (err) => err.message)
+    expect(await Promise.race([opening, flush().then(() => 'pending')])).toBe('a refused link is being cleaned up')
+    logoutGate.resolve(); await flush(); await flush()
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect(t.sockets).toHaveLength(2)
+  })
+
+  it('T26 waits for refused cleanup before start and reconnect can create a new confirmed session', async () => {
+    const t = setup()
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess(STRANGER_PN)
+    const logoutGate = deferred<void>()
+    socket.logoutImpl = () => logoutGate.promise
+    socket.open(STRANGER_PN)
+    ;(t.conn as any).schedule(0)
+    let startDone = false
+    const restart = t.conn.start().then(() => { startDone = true })
+    for (const timer of [...t.timers]) timer.fn()
+    await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    expect(startDone).toBe(false)
+    logoutGate.resolve(); await restart; await flush(); await flush()
+    await t.conn.openLinkWindow()
+    t.last().pairSuccess(OWNER_PN)
+    await flush(); await flush()
+    expect(t.credsOnDisk()?.account).toBeDefined()
+    expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(true)
   })
 })
 

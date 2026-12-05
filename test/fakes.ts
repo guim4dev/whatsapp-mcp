@@ -82,6 +82,13 @@ export class FakeSocket implements SocketLike {
   }
 }
 
+export function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
 /** Fake auth loader: stores creds in <dir>/creds.json like useMultiFileAuthState does. */
 export function fakeAuth(registered: boolean) {
   return async (dir: string): Promise<AuthStateLike> => {

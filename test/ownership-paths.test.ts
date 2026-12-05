@@ -110,7 +110,7 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
     const credsWrite = writer.indexOf('fs.renameSync(tmp, file)')
     expect(ownershipGuard).toBeGreaterThanOrEqual(0)
     expect(ownershipGuard).toBeLessThan(credsWrite)
-    expect(writer).toMatch(/if \(pending !== authorizedSave \|\| !pending \|\| pending\.revoked \|\| this\.authorizedGen !== gen\) return/)
+    expect(writer).toMatch(/if \(pending !== authorizedSave \|\| !pending \|\| pending\.revoked \|\| pending\.failed \|\| this\.authorizedGen !== gen\) return/)
     expect(writer).toMatch(/else \{\s*if \(!live\(\) \|\| !this\.linkWindowOpen\) return/)
   })
 
