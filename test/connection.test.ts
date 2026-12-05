@@ -1302,6 +1302,22 @@ describe('r3937 credential epochs', () => {
     t.windowTimer().fn()
     expect(volumeSnapshot(authDir)).toBe(before)
   })
+
+  it('T37 a lease lost while a relink collects old epochs fails the wipe without throwing', async () => {
+    let owned = true
+    let calls = 0
+    const t = setup({ registered: true, owns: () => owned, removeAuthEntry: () => {
+      calls++
+      if (calls === 1) throw new Error('synthetic remove failure') // the pre-revocation collection keeps this epoch
+      owned = false // the post-revocation collection loses the lease on its first removal
+    } })
+    await t.conn.start()
+    t.last().open()
+    fs.mkdirSync(path.join(t.authDir, 'epochs', '1700000000001-1111111111111111'))
+    expect(() => t.last().close(Disconnect.loggedOut)).not.toThrow()
+    expect(t.conn.state).toBe('logged_out')
+    expect((t.conn as any).revocationPending).toBe(true)
+  })
 })
 
 describe('r3862: deadline on the confirmation itself, and key files under the lease', () => {
