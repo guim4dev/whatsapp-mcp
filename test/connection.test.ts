@@ -690,6 +690,30 @@ describe('r3912 persisted confirmation and pending save', () => {
     await restarted.conn.start()
     expect(restarted.sockets).toHaveLength(0)
   })
+
+  it('T22 revoke releases a reconnect wait so a new link can start', async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const started = new Promise<void>((r) => { entered = r })
+    const t = setup({ beforeCredsWrite: async () => { entered(); await gate } })
+    await t.conn.start(); await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess()
+    await started
+    socket.close(Disconnect.restartRequired)
+    t.timers.find((timer) => timer.ms === 0)!.fn()
+    await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    ;(t.conn as any).refuse(socket, 'identity_missing')
+    await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    const opening = t.conn.openLinkWindow().then(() => 'opened', () => 'rejected')
+    const result = await Promise.race([opening, new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 50))])
+    release(); await flush(); await flush()
+    expect(result).toBe('opened')
+    expect(t.sockets).toHaveLength(2)
+  })
 })
 
 describe('link states (r3856 ALTA 1): provisional creds are never a session', () => {

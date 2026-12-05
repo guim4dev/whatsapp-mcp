@@ -168,7 +168,7 @@ export class WhatsAppConnection {
   private connecting: Promise<void> | null = null
   private connectingGeneration = -1
   private authorizedGen = -1
-  private pendingSave: { gen: number; revoked: boolean; done: Promise<void> } | null = null
+  private pendingSave: { gen: number; revoked: boolean; done: Promise<void>; finish: () => void } | null = null
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
@@ -246,7 +246,10 @@ export class WhatsAppConnection {
   }
 
   private revokePendingSave(): void {
-    if (this.pendingSave) this.pendingSave.revoked = true
+    if (this.pendingSave) {
+      this.pendingSave.revoked = true
+      this.pendingSave.finish()
+    }
     this.pendingSave = null
   }
 
@@ -343,13 +346,17 @@ export class WhatsAppConnection {
     this.creds = auth.state.creds
     const live = () => sock === this.sock && gen === this.generation
     let writes = Promise.resolve()
-    let finishPendingSave: (() => void) | null = null
-    let authorizedSave: { gen: number; revoked: boolean; done: Promise<void> } | null = null
+    let authorizedSave: { gen: number; revoked: boolean; done: Promise<void>; finish: () => void } | null = null
     const beginPendingSave = () => {
-      let finish!: () => void
-      const done = new Promise<void>((resolve) => { finish = resolve })
-      authorizedSave = { gen, revoked: false, done }
-      finishPendingSave = finish
+      let resolveDone!: () => void
+      const done = new Promise<void>((resolve) => { resolveDone = resolve })
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        resolveDone()
+      }
+      authorizedSave = { gen, revoked: false, done, finish }
       this.pendingSave = authorizedSave
     }
     sock.ev.on('creds.update', () => {
@@ -409,9 +416,8 @@ export class WhatsAppConnection {
       }).finally(() => {
         if (saveForWrite && writes === writeTask && this.pendingSave === saveForWrite) {
           this.pendingSave = null
-          finishPendingSave?.()
-          finishPendingSave = null
         }
+        saveForWrite?.finish()
       })
       writes = writeTask
     })
