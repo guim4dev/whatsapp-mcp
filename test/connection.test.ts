@@ -99,6 +99,8 @@ function authFile(authDir: string, name: string): string {
 
 const flush = () => new Promise((r) => setImmediate(r))
 
+const enospc = () => Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
+
 describe('classifyDisconnect', () => {
   it('maps codes to actions', () => {
     expect(classifyDisconnect(Disconnect.loggedOut)).toBe('relink')
@@ -1250,6 +1252,27 @@ describe('r3937 credential epochs', () => {
     fs.writeFileSync(path.join(t.authDir, 'CURRENT'), moved)
     await socket.keys!.set({ session: { moved: { value: 'synthetic' } } }).catch(() => {}) // refused, or kept in the captured epoch
     expect(fs.existsSync(path.join(t.authDir, 'epochs', moved, 'session-moved.json'))).toBe(false)
+  })
+
+  it('T34c a key write of the current epoch that fails rejects, so Baileys sees ENOSPC', async () => {
+    const t = setup({ beforeKeyWrite: async () => { throw enospc() } })
+    await t.conn.openLinkWindow()
+    await expect(t.last().keys!.set({ session: { now: { value: 'synthetic' } } })).rejects.toThrow(/ENOSPC/)
+  })
+
+  it('T34d a failing key write of a revoked epoch resolves and logs auth_key_write_failed', async () => {
+    const gate = deferred<void>()
+    const entered = deferred<void>()
+    const t = setup({ beforeKeyWrite: async () => { entered.resolve(); await gate.promise; throw enospc() } })
+    await t.conn.openLinkWindow()
+    const socket = t.last()
+    const keyWrite = socket.keys!.set({ session: { late: { value: 'synthetic' } } })
+    await entered.promise
+    socket.close(Disconnect.loggedOut)
+    gate.resolve()
+    await expect(keyWrite).resolves.toBeUndefined()
+    const logged = t.lines.map((l) => JSON.parse(l)).filter((l) => l.evt === 'auth_key_write_failed')
+    expect(logged).toHaveLength(1)
   })
 
   it('T35 legacy root credentials without CURRENT are garbage and never load', async () => {
