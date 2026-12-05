@@ -1120,7 +1120,10 @@ describe('r3937 credential epochs', () => {
     expect(loads).toHaveLength(0)
     await restarted.conn.openLinkWindow()
     expect(restarted.sockets).toHaveLength(1)
-    expect(loads[0]).not.toBe(authFile(authDir, 'creds.json'))
+    const activeEpoch = fs.readFileSync(path.join(authDir, 'CURRENT'), 'utf8')
+    expect(activeEpoch).not.toBe(refusedEpoch)
+    expect(loads).toEqual([path.join(authDir, 'epochs', activeEpoch)])
+    expect(fs.existsSync(path.join(authDir, 'epochs', activeEpoch, 'creds.json'))).toBe(false)
     failRemoval = false
   })
 
@@ -1201,6 +1204,36 @@ describe('r3937 credential epochs', () => {
     const restarted = setup({ authDir: t.authDir })
     await restarted.conn.start()
     expect(restarted.sockets).toHaveLength(0)
+  })
+
+  it('T33b a retained creds write stays in its captured epoch when the pointer moves without revocation', async () => {
+    const gate = deferred<void>()
+    const entered = deferred<void>()
+    const t = setup({ beforeCredsWrite: async () => { entered.resolve(); await gate.promise } })
+    await t.conn.openLinkWindow()
+    const socket = t.last()
+    socket.pairSuccess()
+    await entered.promise
+    const captured = fs.readFileSync(path.join(t.authDir, 'CURRENT'), 'utf8')
+    const moved = `${Date.now()}-${'a'.repeat(16)}`
+    fs.mkdirSync(path.join(t.authDir, 'epochs', moved))
+    fs.writeFileSync(path.join(t.authDir, 'CURRENT'), moved)
+    gate.resolve()
+    await flush(); await flush()
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', moved, 'creds.json'))).toBe(false)
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', moved, 'confirmed.json'))).toBe(false)
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', captured, 'creds.json'))).toBe(true)
+  })
+
+  it('T34b a key write issued after the pointer moved never lands in the active epoch', async () => {
+    const t = setup()
+    await t.conn.openLinkWindow()
+    const socket = t.last()
+    const moved = `${Date.now()}-${'b'.repeat(16)}`
+    fs.mkdirSync(path.join(t.authDir, 'epochs', moved))
+    fs.writeFileSync(path.join(t.authDir, 'CURRENT'), moved)
+    await socket.keys!.set({ session: { moved: { value: 'synthetic' } } }).catch(() => {}) // refused, or kept in the captured epoch
+    expect(fs.existsSync(path.join(t.authDir, 'epochs', moved, 'session-moved.json'))).toBe(false)
   })
 
   it('T35 legacy root credentials without CURRENT are garbage and never load', async () => {
