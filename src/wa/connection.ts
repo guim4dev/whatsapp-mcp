@@ -277,10 +277,11 @@ export class WhatsAppConnection {
     return path.join(this.deps.authDir, 'epochs', id)
   }
 
+  /** Stops at once when the lease is lost. The caller checks the lease after this call. */
   private removeLegacyAuthFiles(): void {
     for (const name of fs.readdirSync(this.deps.authDir)) {
       if (name === 'CURRENT' || name === 'epochs') continue
-      if (!this.deps.ownsVolume()) throw new NotOwnerError()
+      if (!this.deps.ownsVolume()) return
       const entry = path.join(this.deps.authDir, name)
       try {
         if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
@@ -291,11 +292,12 @@ export class WhatsAppConnection {
     }
   }
 
+  /** Stops at once when the lease is lost. The caller checks the lease after this call. */
   private collectOldEpochs(activeId: string): void {
     const epochsDir = path.join(this.deps.authDir, 'epochs')
     for (const id of fs.readdirSync(epochsDir)) {
       if (id === activeId) continue
-      if (!this.deps.ownsVolume()) throw new NotOwnerError()
+      if (!this.deps.ownsVolume()) return
       const entry = path.join(epochsDir, id)
       try {
         if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
