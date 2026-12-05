@@ -95,6 +95,7 @@ export type ConnectionDeps = {
   now?: () => number
   beforeCredsWrite?: () => Promise<void>
   serializeCreds?: (creds: Record<string, any>) => string
+  removeAuthEntry?: (entry: string) => void
 }
 
 /**
@@ -170,7 +171,7 @@ export class WhatsAppConnection {
   private connectingGeneration = -1
   private authorizedGen = -1
   private pendingSave: { gen: number; revoked: boolean; failed: boolean; outstanding: number; done: Promise<void>; finish: () => void } | null = null
-  private cleanup: { gen: number; done: Promise<void> } | null = null
+  private cleanup: { gen: number; done: Promise<void>; failed: boolean } | null = null
   private persistedConfirmedGen = -1
   private attempt = 0
   private timer: unknown = null
@@ -245,7 +246,21 @@ export class WhatsAppConnection {
 
   /** Only a CONFIRMED pairing is a session. */
   private hasSession(): boolean {
-    return this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()
+    return !this.refused && !this.cleanup && this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()
+  }
+
+  private async retryRefusedCleanup(cleanup: { gen: number; done: Promise<void>; failed: boolean }): Promise<boolean> {
+    await cleanup.done
+    if (this.cleanup !== cleanup || !cleanup.failed) return this.cleanup === null
+    try {
+      this.wipeAuth(cleanup.gen)
+      if (this.cleanup === cleanup) this.cleanup = null
+      this.refused = null
+      return true
+    } catch (err) {
+      this.deps.log.error({ err }, 'refused_cleanup_failed')
+      return false
+    }
   }
 
   private revokePendingSave(): void {
@@ -272,7 +287,19 @@ export class WhatsAppConnection {
       return
     }
     const cleanup = this.cleanup
-    if (cleanup) await cleanup.done
+    if (cleanup) {
+      const wasFailed = cleanup.failed
+      if (!wasFailed) await cleanup.done
+      if (!wasFailed && this.cleanup === cleanup && cleanup.failed) {
+        // A start already waiting on logout does not race a second cleanup against the refuser.
+        this.state = 'logged_out'
+        return
+      }
+      if (this.cleanup === cleanup && cleanup.failed && !(await this.retryRefusedCleanup(cleanup))) {
+        this.state = 'logged_out'
+        return
+      }
+    }
     fs.mkdirSync(this.deps.authDir, { recursive: true, mode: 0o700 })
     fs.chmodSync(this.deps.authDir, 0o700)
     // A restart ends any window: provisional creds left by it are not a session.
@@ -471,7 +498,11 @@ export class WhatsAppConnection {
   async openLinkWindow(): Promise<void> {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
     if (this.pendingSave && !this.pendingSave.revoked) throw new LinkError('a confirmed link is being saved')
-    if (this.cleanup) throw new LinkError('a refused link is being cleaned up')
+    const cleanup = this.cleanup
+    if (cleanup) {
+      if (!cleanup.failed) throw new LinkError('a refused link is being cleaned up')
+      if (!(await this.retryRefusedCleanup(cleanup))) throw new LinkError('a refused link could not be cleaned up')
+    }
     if (this.state === 'open') throw new LinkError('already linked')
     if (this.linkWindowOpen) throw new LinkError('a link window is already open')
     if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
@@ -577,7 +608,7 @@ export class WhatsAppConnection {
     if (evt === 'account_mismatch') {
       this.refused = 'account_mismatch'
       this.state = 'logged_out'
-      const cleanup = { gen, done: Promise.resolve() }
+      const cleanup = { gen, done: Promise.resolve(), failed: false }
       cleanup.done = (async () => {
         try {
           await new Promise<void>((resolve) => {
@@ -596,14 +627,22 @@ export class WhatsAppConnection {
               finish()
             }
           })
+        } catch (err) {
+          this.deps.log.warn({ err }, 'refused_logout_failed')
         } finally {
           try {
             sock.end(undefined)
           } catch {
             /* ignore */
           }
-          this.wipeAuth(gen)
-          if (this.cleanup === cleanup) this.cleanup = null
+          try {
+            this.wipeAuth(gen)
+            this.refused = null
+            if (this.cleanup === cleanup) this.cleanup = null
+          } catch (err) {
+            cleanup.failed = true
+            this.deps.log.error({ err }, 'refused_cleanup_failed')
+          }
         }
       })()
       this.cleanup = cleanup
@@ -724,7 +763,11 @@ export class WhatsAppConnection {
     this.revokePendingSave()
     const dir = this.deps.authDir
     if (!fs.existsSync(dir)) return
-    for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
+    for (const f of fs.readdirSync(dir)) {
+      const entry = path.join(dir, f)
+      if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
+      else fs.rmSync(entry, { recursive: true, force: true })
+    }
   }
 
   async requestPairingCode(phone: string): Promise<string> {

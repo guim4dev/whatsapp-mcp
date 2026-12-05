@@ -7,7 +7,7 @@ import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
 import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
 
-function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string } = {}) {
+function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; beforeCredsWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string; removeAuthEntry?: (file: string) => void } = {}) {
   const dir = tmpDir()
   const authDir = opts.authDir ?? path.join(dir, 'auth')
   const store = memStore()
@@ -44,6 +44,7 @@ function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; ow
     },
     beforeCredsWrite: opts.beforeCredsWrite,
     serializeCreds: opts.serializeCreds,
+    removeAuthEntry: opts.removeAuthEntry,
     setTimer: (fn, ms) => {
       const t = { fn, ms }
       timers.push(t)
@@ -825,6 +826,91 @@ describe('r3912 persisted confirmation and pending save', () => {
     expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(false)
     expect(fs.existsSync(path.join(t.authDir, 'confirmed.json'))).toBe(false)
     await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+  })
+
+  it('T28 records wipe failure without an unhandled rejection and retries before opening a new link', async () => {
+    let removals = 0
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    const t = setup({ registered: true, removeAuthEntry: (file) => {
+      if (removals++ === 0) throw new Error('synthetic wipe failure')
+      fs.rmSync(file, { recursive: true, force: true })
+    } })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const socket = t.last()
+    const logoutGate = deferred<void>()
+    socket.logoutImpl = () => logoutGate.promise
+    socket.pairSuccess(STRANGER_PN)
+    process.on('unhandledRejection', onUnhandled)
+    let restarting: Promise<void>
+    try {
+    socket.open(STRANGER_PN)
+      restarting = t.conn.start()
+      await flush()
+      expect(t.sockets).toHaveLength(1)
+      logoutGate.resolve()
+      await restarting
+      await flush(); await flush()
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled)
+    }
+
+    expect(unhandled).toHaveLength(0)
+    expect(t.conn.state).toBe('logged_out')
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    expect(t.lines.join('')).toContain('refused_cleanup_failed')
+    expect((t.conn as any).hasSession()).toBe(false)
+    for (const timer of [...t.timers]) timer.fn()
+    await flush(); await flush()
+    expect(t.sockets).toHaveLength(1)
+    expect((t.conn as any).hasSession()).toBe(false)
+    await expect(t.conn.openLinkWindow()).resolves.toBeUndefined()
+    expect(removals).toBeGreaterThanOrEqual(2)
+    expect(fs.readdirSync(t.authDir)).toHaveLength(0)
+    expect(t.sockets).toHaveLength(2)
+  })
+
+  it('T29 keeps refused credentials unusable when every wipe attempt fails', async () => {
+    let loads = 0
+    const t = setup({
+      registered: true,
+      loadAuth: async (dir) => { loads++; return fakeAuth(false)(dir) },
+      removeAuthEntry: () => { throw new Error('synthetic persistent wipe failure') },
+    })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const socket = t.last()
+    socket.pairSuccess(STRANGER_PN)
+    socket.open(STRANGER_PN)
+    await flush(); await flush()
+    expect(fs.existsSync(path.join(t.authDir, 'creds.json'))).toBe(true)
+    expect((t.conn as any).hasSession()).toBe(false)
+    const before = loads
+    await expect(t.conn.openLinkWindow()).rejects.toThrow('a refused link could not be cleaned up')
+    expect(t.sockets).toHaveLength(1)
+    expect(loads).toBe(before)
+  })
+
+  it('start retries a failed refused cleanup before checking for a session', async () => {
+    let removals = 0
+    const t = setup({ registered: true, removeAuthEntry: (file) => {
+      if (removals++ === 0) throw new Error('synthetic first wipe failure')
+      fs.rmSync(file, { recursive: true, force: true })
+    } })
+    t.store.setMeta('account_pn', OWNER_PN)
+    await t.conn.start()
+    const socket = t.last()
+    socket.open(STRANGER_PN)
+    await flush(); await flush()
+    expect((t.conn as any).cleanup).toMatchObject({ failed: true })
+    await t.conn.start()
+    expect(removals).toBeGreaterThanOrEqual(2)
+    expect((t.conn as any).cleanup).toBeNull()
+    expect(t.conn.refused).toBeNull()
+    expect(t.sockets).toHaveLength(1)
+    expect((t.conn as any).hasSession()).toBe(false)
+    expect(fs.readdirSync(t.authDir)).toHaveLength(0)
   })
 })
 

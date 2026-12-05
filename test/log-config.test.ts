@@ -9,6 +9,7 @@ describe('log contract', () => {
   it('keeps only allowlisted fields with safe values', () => {
     const out = strictFields({ evt: 'unauthorized', state: 'open', jid: OWNER_PN, text: 'corpo', headers: { authorization: 'Bearer abc' }, code: 401, route: '5500000000001', err: new TypeError('5500000000001 failed') })
     expect(out).toEqual({ evt: 'unauthorized', state: 'open', code: 401, route: 'other', errType: 'TypeError' })
+    expect(strictFields({ evt: 'refused_cleanup_failed', err: new Error('synthetic') })).toEqual({ evt: 'refused_cleanup_failed', errType: 'Error' })
     // short "token-like" strings are not enough: values must be in the field's closed set
     expect(strictFields({ evt: 'SENT1', state: 'abc', action: 'x', errType: 'Sentinela', code: '401' })).toEqual({ evt: 'other', state: 'other', action: 'other', errType: 'other', code: null })
   })

@@ -30,6 +30,8 @@ export const EVENTS = new Set([
   'provisional_discarded',
   'not_owner',
   'account_mismatch',
+  'refused_cleanup_failed',
+  'refused_logout_failed',
   'creds_save_failed',
   'reconnect_failed',
   'group_refresh_failed',
