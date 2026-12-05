@@ -1,7 +1,9 @@
+import fs from 'node:fs'
 import net from 'node:net'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { loadConfig } from '../src/config.js'
-import { baileysLogger, strictFields } from '../src/log.js'
+import { EVENTS, baileysLogger, strictFields } from '../src/log.js'
 import { isoInZone } from '../src/time.js'
 import { LINK_TOKEN, MCP_TOKEN, OWNER_PN, captureLogger } from './fakes.js'
 
@@ -42,6 +44,62 @@ describe('log contract', () => {
     for (const s of ['DEBUG-SENTINELA', 'WARN-SENTINELA', 'ERR-SENTINELA', '5500000000001', 'decrypt', 'NOMESENT', 'SentinelError']) expect(all).not.toContain(s)
     expect(JSON.parse(lines[1]!)).toMatchObject({ mod: 'baileys', level: 50, errType: 'RangeError', evt: 'baileys_log' })
     expect(JSON.parse(lines[3]!)).toMatchObject({ errType: 'other' })
+  })
+})
+
+/** Index of the `)` that closes the `(` at `open`. String literals are skipped. -1 when unbalanced. */
+function closingParen(text: string, open: number): number {
+  let depth = 0
+  let quote: string | null = null
+  for (let i = open; i < text.length; i++) {
+    const c = text[i]!
+    if (quote) {
+      if (c === '\\') i++
+      else if (c === quote) quote = null
+    } else if (c === "'" || c === '"' || c === '`') {
+      quote = c
+    } else if (c === '(') {
+      depth++
+    } else if (c === ')' && --depth === 0) {
+      return i
+    }
+  }
+  return -1
+}
+
+/** Event literal of every log call in src/ (`log.warn({...}, 'evt')`, `this.log?.info(...)`, `log[level](...)`), with its files. */
+function eventLiterals(): Map<string, Set<string>> {
+  const srcDir = path.resolve(__dirname, '../src')
+  const files = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []))
+  const found = new Map<string, Set<string>>()
+  for (const file of files(srcDir)) {
+    const text = fs.readFileSync(file, 'utf8')
+    for (const call of text.matchAll(/\blog(?:\??\.(?:trace|debug|info|warn|error|fatal)|\[level\])\(/g)) {
+      const open = call.index! + call[0].length - 1
+      const close = closingParen(text, open)
+      if (close < 0) throw new Error(`unbalanced log call in ${path.relative(srcDir, file)}`)
+      const evt = /'([^'\\\n]+)'\s*,?\s*$/.exec(text.slice(open + 1, close))?.[1]
+      if (!evt) continue
+      const where = found.get(evt) ?? new Set<string>()
+      found.set(evt, where.add(path.relative(srcDir, file)))
+    }
+  }
+  return found
+}
+
+describe('event names', () => {
+  it('every event literal src/ passes to a log call is in EVENTS, or the logger writes it as "other"', () => {
+    const found = eventLiterals()
+    expect(found.size).toBeGreaterThan(20) // the scan must see the real calls, not match nothing
+    const unknown = [...found].filter(([evt]) => !EVENTS.has(evt)).map(([evt, where]) => `${evt} <- ${[...where].join(', ')}`).sort()
+    expect(unknown).toEqual([])
+  })
+
+  it('an auth event keeps its name through the real logger', () => {
+    const { log, lines } = captureLogger()
+    log.error({ err: new Error('x') }, 'auth_revoke_failed')
+    expect(JSON.parse(lines[0]!)).toMatchObject({ evt: 'auth_revoke_failed', errType: 'Error' })
   })
 })
 
