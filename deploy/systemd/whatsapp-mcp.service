@@ -1,0 +1,30 @@
+# Template de unit de usuário. scripts/instalar_local.sh troca @NODE@ e @APP@ e grava em
+# ~/.config/systemd/user/whatsapp-mcp.service. Não instale este arquivo com os placeholders.
+[Unit]
+Description=whatsapp-mcp: MCP do WhatsApp (Baileys) rodando local
+
+[Service]
+EnvironmentFile=%h/.config/whatsapp-mcp/env
+WorkingDirectory=@APP@
+ExecStart=@NODE@ --disable-warning=ExperimentalWarning @APP@/dist/index.js
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryHigh=384M
+MemoryMax=640M
+NoNewPrivileges=yes
+ProtectSystem=strict
+# ReadWritePaths também sobrepõe ProtectHome=read-only para o diretório de dados.
+ReadWritePaths=%h/.local/share/whatsapp-mcp
+PrivateTmp=yes
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+ProtectHome=read-only
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
