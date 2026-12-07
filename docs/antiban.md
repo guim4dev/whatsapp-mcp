@@ -100,10 +100,14 @@ Eventos de log novos: `reconnect_held`, `antiban_state_invalid` e `antiban_state
 
 ## Aquecimento
 
-O `WarmUp` conta 7 dias a partir do primeiro uso. No dia 1 cabem 20 envios. Cada dia seguinte aceita cerca de 1,8 vez o dia anterior.
+O `WarmUp` conta 7 dias. No dia 1 cabem 20 envios. Cada dia seguinte aceita cerca de 1,8 vez o dia anterior.
 Esse teto vale também para a conta antiga do dono.
 
-Decisão pendente: manter o aquecimento, desligá-lo para contas antigas ou mudar o início da contagem.
+O estado do aquecimento só é gravado em `antiban.json` quando há evento ruim ou envio. Com o envio desligado, só um evento ruim grava o estado.
+Sem estado gravado, cada boot começa no dia 1. O dia 1 começa na hora do boot, não no primeiro envio.
+Quando o estado está gravado, o próximo boot continua a contagem.
+
+Decisão: manter o aquecimento. Ele só afeta o envio, que está desligado. Mais estrito é mais seguro.
 
 ## Dependências transitivas
 
