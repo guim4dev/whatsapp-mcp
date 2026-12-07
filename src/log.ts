@@ -39,6 +39,9 @@ export const EVENTS = new Set([
   'reconnect_failed',
   'stale_connect_failed',
   'group_refresh_failed',
+  'reconnect_held',
+  'antiban_state_invalid',
+  'antiban_state_failed',
   'history_chunk_stored',
   'ingest_failed',
   'ingest_buffer_overflow',
@@ -62,7 +65,7 @@ const ENUMS: Record<string, Set<string>> = {
   method: new Set(['GET', 'POST', 'DELETE', 'HEAD', 'other']),
   mod: new Set(['baileys', 'console', 'stdout', 'stderr', 'warning']),
   signal: new Set(['SIGTERM', 'SIGINT']),
-  reason: new Set(['proxy', 'https', 'host', 'origin', 'fetch_site', 'csrf', 'disabled', 'not_allowlisted', 'rate_minute', 'rate_hour', 'rate_day', 'invalid', 'busy', 'stale', 'lease']),
+  reason: new Set(['proxy', 'https', 'host', 'origin', 'fetch_site', 'csrf', 'disabled', 'not_allowlisted', 'rate_minute', 'rate_hour', 'rate_day', 'invalid', 'busy', 'stale', 'lease', 'risk', 'throttled', 'timelock', 'warmup']),
   event: new Set(['history', 'upsert', 'update', 'delete', 'chats.upsert', 'chats.update', 'chats.delete', 'contacts.upsert', 'contacts.update', 'lid', 'groups.upsert', 'groups.update']),
 }
 
