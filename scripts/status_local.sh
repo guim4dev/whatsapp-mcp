@@ -54,6 +54,8 @@ if [ -r "$CONF/mcp-token" ]; then
           }
           const d = JSON.parse(r.content[0].text)
           console.log(`whatsapp_status: estado=${d.state} envio=${d.send_enabled ? "ligado" : "desligado"} contagens=${JSON.stringify(d.counts)}`)
+          const a = d.antiban
+          console.log(a ? `antiban: risco=${a.risk} pontuação=${a.score} desconexões_1h=${a.disconnects_last_hour} falhas_1h=${a.failed_last_hour} reconexão_retida=${a.reconnect_held ? "sim" : "não"} aquecimento=${a.warmup.phase} dia=${a.warmup.day}/${a.warmup.total_days} enviadas_hoje=${a.warmup.today_sent}/${a.warmup.today_limit}` : "antiban: sem dados")
         } catch {
           console.log("whatsapp_status: resposta inesperada")
           process.exit(1)
