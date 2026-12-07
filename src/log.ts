@@ -56,6 +56,7 @@ export const EVENTS = new Set([
 const ENUMS: Record<string, Set<string>> = {
   evt: EVENTS,
   state: new Set(['awaiting_link', 'connecting', 'open', 'logged_out']),
+  host: new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '::']),
   action: new Set(['reconnect', 'restart', 'relink', 'stop', 'refuse', 'expired', 'linked', 'stopped']),
   route: new Set(['/healthz', '/mcp', '/link', '/link/open', '/link/pair', 'other']),
   method: new Set(['GET', 'POST', 'DELETE', 'HEAD', 'other']),

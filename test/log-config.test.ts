@@ -27,6 +27,11 @@ describe('log contract', () => {
     expect(all).not.toContain('falha com')
   })
 
+  it('the bind address reaches the log only from a closed set; any other address becomes "other"', () => {
+    expect(strictFields({ evt: 'listening', host: '127.0.0.1', port: 3210 })).toEqual({ evt: 'listening', host: '127.0.0.1', port: 3210 })
+    expect(strictFields({ evt: 'listening', host: '100.98.172.5' })).toEqual({ evt: 'listening', host: 'other' })
+  })
+
   it('Baileys logger forwards only level + error class, never content', () => {
     const { log, lines } = captureLogger()
     const bl = baileysLogger(log)
@@ -115,6 +120,11 @@ describe('config', () => {
     expect(() => loadConfig({ MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: MCP_TOKEN, PUBLIC_HOST: 'h' })).toThrow(/differ/)
     expect(() => loadConfig({ MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: 'p'.repeat(40) })).toThrow(/PUBLIC_HOST/)
     expect(loadConfig({ MCP_TOKEN, LINK_TOKEN, PROXY_SECRET: 'p'.repeat(40), PUBLIC_HOST: 'wa.example.test' }).proxySecret).toHaveLength(40)
+  })
+  it('listens on 127.0.0.1 unless HOST says otherwise (blank HOST means the default)', () => {
+    expect(loadConfig(base).host).toBe('127.0.0.1')
+    expect(loadConfig({ ...base, HOST: '0.0.0.0' }).host).toBe('0.0.0.0')
+    expect(loadConfig({ ...base, HOST: '  ' }).host).toBe('127.0.0.1')
   })
   it('sending is off by default; allowlist defaults to self; error messages never echo the token', () => {
     const c = loadConfig(base)

@@ -6,6 +6,8 @@ export type Config = {
   /** Shared secret that only the app's nginx adds (X-WA-Proxy-Auth). Required when trustProxy is on. */
   proxySecret: string | null
   publicHost: string | null
+  /** Address to listen on (HOST). Loopback by default; only the local install needs nothing else. */
+  host: string
   port: number
   dataDir: string
   authDir: string
@@ -60,6 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     token,
     linkToken,
     publicHost: env.PUBLIC_HOST?.trim().toLowerCase() || null,
+    host: env.HOST?.trim() || '127.0.0.1',
     port: intEnv(env, 'PORT', 3000),
     dataDir,
     authDir: path.join(dataDir, 'auth'),
