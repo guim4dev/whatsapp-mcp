@@ -145,6 +145,8 @@ systemctl --user disable --now whatsapp-mcp
 rm -rf ~/.local/share/whatsapp-mcp
 ```
 
+`rm -rf ~/.local/share/whatsapp-mcp` apaga também o `antiban.json` (estado do antiban, com os chats conhecidos), além da sessão e do banco. Os tokens ficam em `~/.config/whatsapp-mcp`. Apague essa pasta também se quiser zerar tudo.
+
 Isso desvincula só no servidor. O aparelho segue listado no celular até você removê-lo em **Aparelhos conectados**.
 
 ## Variáveis de ambiente

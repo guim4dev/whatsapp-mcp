@@ -80,6 +80,7 @@ Os limites do antiban (8 por minuto, 200 por hora e 1500 por dia) são mais alto
 ## Estado salvo: `antiban.json`
 
 - Caminho: `DATA_DIR/antiban.json`, no volume de dados.
+- Na reversão local (`rm -rf ~/.local/share/whatsapp-mcp`), este arquivo é apagado, além da sessão e do banco. Os tokens ficam em `~/.config/whatsapp-mcp`. Apague essa pasta também se quiser zerar tudo.
 - Guarda: o risco, `held_until`, os eventos ruins da última hora (tipo e timestamp original), o estado do aquecimento e os chats conhecidos (JIDs).
 - Os JIDs não aparecem em status nem em log.
 - Lido só depois de adquirir o lease e antes de a conexão começar.
