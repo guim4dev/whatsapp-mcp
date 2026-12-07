@@ -17,6 +17,8 @@ export type ConnectionView = {
   me: { pn: string | null; lid: string | null; name: string | null } | null
   lastDisconnect: { code: number | null; action: string; at: number } | null
   stopped: boolean
+  /** True while the automatic reconnect is held by a high antiban risk. */
+  reconnectHeld?: boolean
   refused: string | null
   binding(): Binding | null
   stillBound(b: Binding): boolean
@@ -177,6 +179,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
         last_message_at: iso(counts.lastMessageTs),
         counts: { chats: counts.chats, messages: counts.messages, contacts: counts.contacts, groups: counts.groups },
         send_enabled: guard.enabled,
+        antiban: antiban ? antiban.status(conn.reconnectHeld === true) : null,
         time_zone: timeZone,
       }
     }),
