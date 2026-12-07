@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { ChatKind, ChatRow, MessageRow, Store } from '../db.js'
 import { maskJid } from '../log.js'
 import { isoInZone, parseWhen } from '../time.js'
+import type { AntiBanGuard } from '../wa/antiban.js'
 import type { Binding, LinkState, SocketLike } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
 import { SendBlocked, type SendGuard, humanDelayMs } from '../wa/send.js'
@@ -25,6 +26,7 @@ export type ToolContext = {
   store: Store
   conn: ConnectionView
   guard: SendGuard
+  antiban?: AntiBanGuard
   timeZone: string
   sleep?: (ms: number) => Promise<void>
 }
@@ -67,7 +69,7 @@ function stateMessage(state: LinkState): string {
 }
 
 export function createMcpServer(ctx: ToolContext): McpServer {
-  const { store, conn, guard, timeZone } = ctx
+  const { store, conn, guard, timeZone, antiban } = ctx
   const sleep = ctx.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
   const iso = (ts: number | null | undefined) => isoInZone(ts ?? null, timeZone)
 
@@ -345,12 +347,20 @@ export function createMcpServer(ctx: ToolContext): McpServer {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     wrap(async (a: { to: string; text: string }) => {
-      guard.check(a.to, a.text) // policy errors first (disabled, not allowlisted, invalid)
+      const canonical = guard.check(a.to, a.text) // policy errors first (disabled, not allowlisted, invalid)
       requireOpen()
-      const { jid, result } = await guard.run(a.to, a.text, conn, humanDelayMs(), sleep, async (target) => {
+      // Antiban runs before guard.run: a risk, throttle, timelock or warm-up block spends no daily quota.
+      const pacing = antiban ? await antiban.beforeSend(canonical, a.text) : 0
+      const { jid, result } = await guard.run(a.to, a.text, conn, Math.max(humanDelayMs(), pacing), sleep, async (target) => {
         const sock = requireOpen() // guard.run already re-checked that the verified link did not change
-        return sock.sendMessage(target, { text: a.text })
+        try {
+          return await sock.sendMessage(target, { text: a.text })
+        } catch (err) {
+          antiban?.onSendError(err) // counts only a failed send, never a policy block
+          throw err
+        }
       })
+      antiban?.afterSend(jid, a.text)
       return { sent: true, to: jid, id: result?.key?.id ?? null, at: iso(Math.floor(Date.now() / 1000)) }
     }),
   )

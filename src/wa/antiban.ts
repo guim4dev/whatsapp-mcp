@@ -15,6 +15,8 @@ const HOUR = 3_600_000
 /** A persisted event later than now + this tolerance is a clock error: it is discarded. */
 const FUTURE_TOLERANCE_MS = 2 * MINUTE
 const MAX_CHATS = 5_000
+/** Longest pacing wait accepted. Pacing needs at most about 11 s with the 3.8.1 defaults. A longer wait is a rate window (per minute or hour): it blocks instead of holding the request. */
+const MAX_PACING_WAIT_MS = 15 * SECOND
 const HIGH_SCORE = 40
 const BAD_KINDS = ['disconnect', 'forbidden', 'loggedOut', 'messageFailed', 'timelock'] as const
 
@@ -219,6 +221,7 @@ export class AntiBanGuard {
     if (!this.warmup.canSend()) throw new SendBlocked('warmup', 'daily warm-up limit reached')
     const delay = await this.limiter.getDelay(jid, text)
     if (delay < 0) throw new SendBlocked('throttled', 'rate limit: message blocked')
+    if (delay > MAX_PACING_WAIT_MS) throw new SendBlocked('throttled', 'rate limit window is full: try again later')
     return delay
   }
 
