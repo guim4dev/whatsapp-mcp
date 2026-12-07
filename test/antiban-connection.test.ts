@@ -171,4 +171,17 @@ describe('anti-ban hold on reconnect (item 3)', () => {
     await h.fireLast()
     expect(h.sockets).toHaveLength(1)
   })
+
+  it('no session, window closed, high risk: a held reconnect keeps awaiting_link (parear_local.sh needs it)', async () => {
+    const antiban = guardAt(path.join(tmpDir(), 'antiban.json'))
+    antiban.onDisconnect(403)
+    const h = harness({ antiban })
+    await h.conn.start()
+    expect(h.conn.state).toBe('awaiting_link')
+    ;(h.conn as any).schedule(0)
+    await h.fireLast()
+    expect(h.conn.reconnectHeld).toBe(true)
+    expect(h.sockets).toHaveLength(0)
+    expect(h.conn.state).toBe('awaiting_link')
+  })
 })

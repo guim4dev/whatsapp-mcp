@@ -903,7 +903,7 @@ export class WhatsAppConnection {
       this.reconnectHeld = false
       return false
     }
-    if (this.state !== 'logged_out') this.state = 'connecting'
+    if (this.state !== 'logged_out' && this.state !== 'awaiting_link') this.state = 'connecting'
     if (!this.reconnectHeld) this.deps.log.warn({ state: this.state }, 'reconnect_held')
     this.reconnectHeld = true
     return true

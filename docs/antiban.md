@@ -80,6 +80,7 @@ Os limites do antiban (8 por minuto, 200 por hora e 1500 por dia) são mais alto
 ## Estado salvo: `antiban.json`
 
 - Caminho: `DATA_DIR/antiban.json`, no volume de dados.
+- Na reversão local (`rm -rf ~/.local/share/whatsapp-mcp`), este arquivo é apagado, além da sessão e do banco. Os tokens ficam em `~/.config/whatsapp-mcp`. Apague essa pasta também se quiser zerar tudo.
 - Guarda: o risco, `held_until`, os eventos ruins da última hora (tipo e timestamp original), o estado do aquecimento e os chats conhecidos (JIDs).
 - Os JIDs não aparecem em status nem em log.
 - Lido só depois de adquirir o lease e antes de a conexão começar.
@@ -100,10 +101,14 @@ Eventos de log novos: `reconnect_held`, `antiban_state_invalid` e `antiban_state
 
 ## Aquecimento
 
-O `WarmUp` conta 7 dias a partir do primeiro uso. No dia 1 cabem 20 envios. Cada dia seguinte aceita cerca de 1,8 vez o dia anterior.
+O `WarmUp` conta 7 dias. No dia 1 cabem 20 envios. Cada dia seguinte aceita cerca de 1,8 vez o dia anterior.
 Esse teto vale também para a conta antiga do dono.
 
-Decisão pendente: manter o aquecimento, desligá-lo para contas antigas ou mudar o início da contagem.
+O estado do aquecimento só é gravado em `antiban.json` quando há evento ruim ou envio. Com o envio desligado, só um evento ruim grava o estado.
+Sem estado gravado, cada boot começa no dia 1. O dia 1 começa na hora do boot, não no primeiro envio.
+Quando o estado está gravado, o próximo boot continua a contagem.
+
+Decisão: manter o aquecimento. Ele só afeta o envio, que está desligado. Mais estrito é mais seguro.
 
 ## Dependências transitivas
 
