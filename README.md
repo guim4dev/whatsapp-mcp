@@ -87,6 +87,11 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
 
 Quem liga o envio é o Guima, no painel do CapRover (env vars do app), seguido de "Save & Update".
 
+### Antiban (risco de bloqueio)
+
+O servidor usa a parte defensiva do `baileys-antiban` 3.8.1, em versão exata. Ele segura a reconexão automática com risco alto.
+Ele limita o ritmo do envio. Não usa proxy nem webhook. Detalhes, limites e auditoria: [docs/antiban.md](docs/antiban.md).
+
 ## Rodar na omarchy (local)
 
 O servidor também roda nesta máquina, como serviço de usuário do systemd. Este caminho não usa o CapRover.

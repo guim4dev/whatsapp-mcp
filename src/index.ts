@@ -1,6 +1,7 @@
 // FIRST import: silences console/stdout/stderr before any dependency (libsignal dumps session keys) loads.
 import { flushStray, setStraySink } from './quiet.js'
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import pino from 'pino'
 import makeWASocket, { Browsers, BufferJSON, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
@@ -8,6 +9,7 @@ import { Store } from './db.js'
 import { baileysLogger, createLogger } from './log.js'
 import { createHttpServer } from './http/server.js'
 import { createMcpServer } from './mcp/tools.js'
+import { AntiBanGuard } from './wa/antiban.js'
 import { WhatsAppConnection } from './wa/connection.js'
 import { SendGuard } from './wa/send.js'
 
@@ -40,11 +42,18 @@ const guard = new SendGuard(store, {
   isOwner: owns,
 })
 
+const antiban = new AntiBanGuard({
+  statePath: path.join(config.dataDir, 'antiban.json'),
+  isOwner: owns,
+  log,
+})
+
 const conn = new WhatsAppConnection({
   authDir: config.authDir,
   store,
   log,
   ownsVolume: owns,
+  antiban,
   loadAuth: async (dir) => {
     const auth = await useMultiFileAuthState(dir)
     return { state: auth.state, saveCreds: async () => {} }
@@ -71,7 +80,7 @@ const httpServer = createHttpServer({
   localPort: config.publicHost ? null : config.port,
   log,
   link: conn,
-  createMcp: () => createMcpServer({ store, conn, guard, timeZone: config.timeZone }),
+  createMcp: () => createMcpServer({ store, conn, guard, antiban, timeZone: config.timeZone }),
 })
 
 function prune() {
@@ -94,6 +103,7 @@ function acquireAndStart() {
   if (store.acquireLease(instanceId, Date.now(), LEASE_STALE_MS)) {
     ownsVolume = true
     log.info({}, 'lease_acquired')
+    antiban.load() // reads antiban.json only now: the lease is held and the socket has not started
     conn.start().catch((err) => log.error({ err }, 'whatsapp_start_failed'))
     const beat = setInterval(() => {
       if (!store.renewLease(instanceId, Date.now())) {

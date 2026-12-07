@@ -82,6 +82,14 @@ export type AuthStateLike = {
   saveCreds: () => Promise<void>
 }
 
+/** Anti-ban hooks. The connection depends on this shape only; without it the connection behaves as before. */
+export type AntiBanPort = {
+  onDisconnect(code: number | undefined): void
+  onOpen(): void
+  reconnectHint(code: number | undefined): number
+  riskHigh(): boolean
+}
+
 export type ConnectionDeps = {
   authDir: string
   store: Store
@@ -96,6 +104,7 @@ export type ConnectionDeps = {
   beforeCredsWrite?: () => Promise<void>
   serializeCreds?: (creds: Record<string, any>) => string
   removeAuthEntry?: (entry: string) => void
+  antiban?: AntiBanPort
 }
 
 /**
@@ -145,6 +154,8 @@ export const PAIRING_COOLDOWN_MS = 60_000
 export const PAIRING_MAX_PER_WINDOW = 3
 export const MAX_BUFFERED_EVENTS = 10_000
 export const LOGOUT_TIMEOUT_MS = 5_000
+/** Re-check period while the anti-ban risk holds a reconnect. */
+export const RISK_RECHECK_MS = 300_000
 
 export class LinkError extends Error {}
 /** This instance does not hold the data-volume lease: it must not touch the WhatsApp session. */
@@ -173,6 +184,8 @@ export class WhatsAppConnection {
   stopped = false
   refused: 'account_mismatch' | null = null
   linkWindowUntil: number | null = null
+  /** True while an anti-ban hold keeps an automatic reconnect waiting. */
+  reconnectHeld = false
   /** Incremented for every new socket and every window change; stale results compare against it. */
   generation = 0
   private windowGeneration = 0
@@ -417,6 +430,10 @@ export class WhatsAppConnection {
     if (!this.hasSession() && !this.linkWindowOpen) {
       if (this.state !== 'logged_out') this.state = 'awaiting_link'
       this.deps.log.info({ state: this.state }, 'waiting_for_link_window')
+      return
+    }
+    if (this.holdReconnect()) {
+      this.schedule(RISK_RECHECK_MS)
       return
     }
     await this.connect()
@@ -789,6 +806,8 @@ export class WhatsAppConnection {
     this.state = 'open'
     this.qr = null
     this.attempt = 0
+    this.reconnectHeld = false
+    this.deps.antiban?.onOpen()
     this.refused = null
     this.me = { pn, lid, name: sock.user?.name ?? null }
     this.deps.store.setMeta('me_pn', pn)
@@ -819,6 +838,7 @@ export class WhatsAppConnection {
   }
 
   private onClose(code: number | undefined): void {
+    this.deps.antiban?.onDisconnect(code)
     const action = classifyDisconnect(code)
     this.lastDisconnect = { code: code ?? null, action, at: this.now() }
     this.generation++
@@ -852,20 +872,41 @@ export class WhatsAppConnection {
       return
     }
     if (this.state !== 'awaiting_link') this.state = 'connecting'
-    this.schedule(action === 'restart' ? 0 : backoffMs(this.attempt++))
+    if (action === 'restart') this.schedule(0, false)
+    else this.schedule(Math.max(backoffMs(this.attempt++), this.deps.antiban?.reconnectHint(code) ?? 0))
   }
 
-  private schedule(ms: number): void {
+  private schedule(ms: number, holdable = true): void {
     this.clearTimer(this.timer)
     this.timer = this.setTimer(() => {
       this.timer = null
       if (this.stopped || this.sock) return
+      if (holdable && this.holdReconnect()) {
+        this.schedule(RISK_RECHECK_MS)
+        return
+      }
       this.connect().catch((err) => {
         this.deps.log.error({ err }, 'reconnect_failed')
         if (err instanceof NotOwnerError) return // lease lost: index.ts exits; never retry without the lease
         this.schedule(backoffMs(this.attempt++))
       })
     }, ms)
+  }
+
+  /**
+   * Anti-ban hold: no automatic reconnect while the risk is high, unless the link window is open.
+   * Returns true when the reconnect must wait; the caller then schedules a re-check.
+   */
+  private holdReconnect(): boolean {
+    const antiban = this.deps.antiban
+    if (!antiban || this.linkWindowOpen || !antiban.riskHigh()) {
+      this.reconnectHeld = false
+      return false
+    }
+    if (this.state !== 'logged_out') this.state = 'connecting'
+    if (!this.reconnectHeld) this.deps.log.warn({ state: this.state }, 'reconnect_held')
+    this.reconnectHeld = true
+    return true
   }
 
   /** Removes the session files. Only when WhatsApp says the device was logged out, or a foreign account linked. */

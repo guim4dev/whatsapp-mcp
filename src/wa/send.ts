@@ -2,7 +2,7 @@ import type { Store } from '../db.js'
 
 export class SendBlocked extends Error {
   constructor(
-    readonly reason: 'disabled' | 'not_allowlisted' | 'rate_minute' | 'rate_hour' | 'rate_day' | 'invalid' | 'busy' | 'stale' | 'lease',
+    readonly reason: 'disabled' | 'not_allowlisted' | 'rate_minute' | 'rate_hour' | 'rate_day' | 'invalid' | 'busy' | 'stale' | 'lease' | 'risk' | 'throttled' | 'timelock' | 'warmup',
     message: string,
   ) {
     super(message)
