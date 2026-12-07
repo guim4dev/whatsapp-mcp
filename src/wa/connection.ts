@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
 import type { Logger } from 'pino'
 import { Ingestor, normalizeJid } from './ingest.js'
 import type { Store } from '../db.js'
@@ -92,15 +93,19 @@ export type ConnectionDeps = {
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (t: unknown) => void
   now?: () => number
+  beforeCredsWrite?: () => Promise<void>
+  serializeCreds?: (creds: Record<string, any>) => string
+  removeAuthEntry?: (entry: string) => void
 }
 
 /**
  * Wraps the auth state handed to the socket: Baileys writes and deletes key files through keys.set
  * (socket.js:776 and the signal store) outside creds.update. Every key read/write/clear requires the lease
  * AND the socket's generation; a socket of an older generation or of an instance that lost the lease cannot
- * touch the session files.
+ * touch the session files. A failed key write is dropped and logged only once it is no longer allowed;
+ * while it is still allowed (ENOSPC, EIO) the error reaches Baileys.
  */
-export function guardAuth(auth: AuthStateLike, allowed: () => boolean): AuthStateLike['state'] {
+export function guardAuth(auth: AuthStateLike, allowed: () => boolean, onKeyWriteError?: (err: unknown) => void): AuthStateLike['state'] {
   const keys = auth.state.keys ?? {}
   const check = () => {
     if (!allowed()) throw new NotOwnerError()
@@ -112,7 +117,10 @@ export function guardAuth(auth: AuthStateLike, allowed: () => boolean): AuthStat
     },
     set: async (data: unknown) => {
       check()
-      return keys.set(data)
+      try { return await keys.set(data) } catch (err) {
+        if (allowed()) throw err
+        onKeyWriteError?.(err)
+      }
     },
   }
   if (typeof keys.clear === 'function') {
@@ -124,10 +132,19 @@ export function guardAuth(auth: AuthStateLike, allowed: () => boolean): AuthStat
   return { creds: auth.state.creds, keys: guarded }
 }
 
+function atomicWrite(file: string, content: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  fs.writeFileSync(tmp, content, { mode: 0o600 })
+  fs.chmodSync(tmp, 0o600)
+  fs.renameSync(tmp, file)
+}
+
 export const LINK_WINDOW_MS = 10 * 60_000
 export const PAIRING_COOLDOWN_MS = 60_000
 export const PAIRING_MAX_PER_WINDOW = 3
 export const MAX_BUFFERED_EVENTS = 10_000
+export const LOGOUT_TIMEOUT_MS = 5_000
 
 export class LinkError extends Error {}
 /** This instance does not hold the data-volume lease: it must not touch the WhatsApp session. */
@@ -163,12 +180,18 @@ export class WhatsAppConnection {
   private pairingRequests: number[] = []
   private sock: SocketLike | null = null
   private connecting: Promise<void> | null = null
+  private connectingGeneration = -1
+  private authorizedGen = -1
+  private pendingSave: { gen: number; revoked: boolean; failed: boolean; outstanding: number; done: Promise<void>; finish: () => void } | null = null
+  private cleanup: { gen: number; done: Promise<void>; failed: boolean } | null = null
+  private persistedConfirmedGen = -1
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
   private buffer: { event: string; arg: unknown; fn: (a: unknown) => void }[] = []
   /** Creds of the current socket (in memory; Baileys mutates them). */
   private creds: AuthStateLike['state']['creds'] | null = null
+  private revocationPending = false
   /**
    * Generation whose confirmation we accepted: loaded confirmed from disk, or seen confirmed BEFORE the window's
    * absolute deadline. A confirmation that arrives after the deadline is never accepted, even if the timer
@@ -215,8 +238,90 @@ export class WhatsAppConnection {
     return this.linkWindowUntil !== null && this.linkWindowUntil > this.now()
   }
 
+  private createEpoch(): string {
+    const id = `${this.now()}-${randomBytes(8).toString('hex')}`
+    const dir = path.join(this.deps.authDir, 'epochs', id)
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    fs.chmodSync(dir, 0o700)
+    return id
+  }
+
+  /** Read only. The active epoch dir, or null when CURRENT is missing, invalid, points to nothing, or is revoked. */
+  private activeEpochDir(): string | null {
+    let id = ''
+    try { id = fs.readFileSync(path.join(this.deps.authDir, 'CURRENT'), 'utf8').trim() } catch { return null }
+    if (!/^[0-9]+-[a-f0-9]{16}$/.test(id)) return null
+    const dir = path.join(this.deps.authDir, 'epochs', id)
+    if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, 'REVOKED'))) return null
+    return dir
+  }
+
+  /**
+   * Owner only. Returns the active epoch dir. When none is usable, points CURRENT at a new empty epoch.
+   * Then removes legacy root files and every other epoch. Throws NotOwnerError as soon as the lease is lost.
+   */
+  private ensureEpochDir(): string {
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    const active = this.activeEpochDir()
+    if (active) {
+      this.removeLegacyAuthFiles()
+      this.collectOldEpochs(path.basename(active))
+      if (!this.deps.ownsVolume()) throw new NotOwnerError()
+      return active
+    }
+    const id = this.createEpoch()
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    atomicWrite(path.join(this.deps.authDir, 'CURRENT'), id)
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    this.removeLegacyAuthFiles()
+    this.collectOldEpochs(id)
+    if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    return path.join(this.deps.authDir, 'epochs', id)
+  }
+
+  /** Stops at once when the lease is lost. The caller checks the lease after this call. */
+  private removeLegacyAuthFiles(): void {
+    try {
+      for (const name of fs.readdirSync(this.deps.authDir)) {
+        if (name === 'CURRENT' || name === 'epochs') continue
+        if (!this.deps.ownsVolume()) return
+        const entry = path.join(this.deps.authDir, name)
+        try {
+          if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
+          else fs.rmSync(entry, { recursive: true, force: true })
+        } catch (err) {
+          this.deps.log.error({ err }, 'auth_gc_failed')
+        }
+      }
+    } catch (err) {
+      this.deps.log.error({ err }, 'auth_gc_failed')
+    }
+  }
+
+  /** Stops at once when the lease is lost. The caller checks the lease after this call. */
+  private collectOldEpochs(activeId: string): void {
+    try {
+      const epochsDir = path.join(this.deps.authDir, 'epochs')
+      for (const id of fs.readdirSync(epochsDir)) {
+        if (id === activeId) continue
+        if (!this.deps.ownsVolume()) return
+        const entry = path.join(epochsDir, id)
+        try {
+          if (this.deps.removeAuthEntry) this.deps.removeAuthEntry(entry)
+          else fs.rmSync(entry, { recursive: true, force: true })
+        } catch (err) {
+          this.deps.log.error({ err }, 'auth_gc_failed')
+        }
+      }
+    } catch (err) {
+      this.deps.log.error({ err }, 'auth_gc_failed')
+    }
+  }
+
   private savedStatus(): SessionStatus {
-    const f = path.join(this.deps.authDir, 'creds.json')
+    const dir = this.activeEpochDir()
+    if (!dir) return 'none'
+    const f = path.join(dir, 'creds.json')
     if (!fs.existsSync(f)) return 'none'
     try {
       return sessionStatus(JSON.parse(fs.readFileSync(f, 'utf8')))
@@ -225,14 +330,49 @@ export class WhatsAppConnection {
     }
   }
 
+  private confirmedMarkerMatches(): boolean {
+    const dir = this.activeEpochDir()
+    return dir !== null && this.confirmedMarkerMatchesAt(dir)
+  }
+
+  private confirmedMarkerMatchesAt(dir: string): boolean {
+    try {
+      const creds = JSON.parse(fs.readFileSync(path.join(dir, 'creds.json'), 'utf8'))
+      const marker = JSON.parse(fs.readFileSync(path.join(dir, 'confirmed.json'), 'utf8'))
+      const accountHash = createHash('sha256').update(JSON.stringify(creds.account)).digest('hex')
+      return sessionStatus(creds) === 'confirmed' && marker.id === creds.me.id && marker.accountHash === accountHash
+    } catch { return false }
+  }
+
   /** Only a CONFIRMED pairing is a session. */
   private hasSession(): boolean {
-    return this.savedStatus() === 'confirmed'
+    return !this.revocationPending && !this.refused && !this.cleanup && this.savedStatus() === 'confirmed' && this.confirmedMarkerMatches()
+  }
+
+  private async retryRefusedCleanup(cleanup: { gen: number; done: Promise<void>; failed: boolean }): Promise<boolean> {
+    await cleanup.done
+    if (this.cleanup !== cleanup || !cleanup.failed) return this.cleanup === null
+    try {
+      if (!this.wipeAuth(cleanup.gen)) return false
+      if (this.cleanup === cleanup) this.cleanup = null
+      return true
+    } catch (err) {
+      this.deps.log.error({ err }, 'refused_cleanup_failed')
+      return false
+    }
+  }
+
+  private revokePendingSave(): void {
+    if (this.pendingSave) {
+      this.pendingSave.revoked = true
+      this.pendingSave.finish()
+    }
+    this.pendingSave = null
   }
 
   /** Wipes creds that never became a session. Owner only. */
   private discardProvisional(): void {
-    if (this.savedStatus() === 'provisional' && this.deps.ownsVolume()) {
+    if ((this.savedStatus() === 'provisional' || (this.savedStatus() === 'confirmed' && !this.confirmedMarkerMatches())) && this.deps.ownsVolume()) {
       this.wipeAuth()
       this.deps.log.info({ action: 'expired' }, 'provisional_discarded')
     }
@@ -242,6 +382,31 @@ export class WhatsAppConnection {
   async start(): Promise<void> {
     this.stopped = false
     if (!this.deps.ownsVolume()) {
+      this.deps.log.info({ state: this.state }, 'lease_waiting')
+      return
+    }
+    if (this.revocationPending && !this.wipeAuth()) {
+      this.state = 'logged_out'
+      return
+    }
+    const cleanup = this.cleanup
+    if (cleanup) {
+      const wasFailed = cleanup.failed
+      if (!wasFailed) await cleanup.done
+      if (!wasFailed && this.cleanup === cleanup && cleanup.failed) {
+        // A start already waiting on logout does not race a second cleanup against the refuser.
+        this.state = 'logged_out'
+        return
+      }
+      if (this.cleanup === cleanup && cleanup.failed && !(await this.retryRefusedCleanup(cleanup))) {
+        this.state = 'logged_out'
+        return
+      }
+    }
+    try {
+      this.ensureEpochDir()
+    } catch (err) {
+      if (!(err instanceof NotOwnerError)) throw err
       this.deps.log.info({ state: this.state }, 'lease_waiting')
       return
     }
@@ -259,11 +424,38 @@ export class WhatsAppConnection {
 
   /** At most one connect in flight. */
   private connect(): Promise<void> {
-    if (this.connecting) return this.connecting
-    this.connecting = this.doConnect().finally(() => {
-      this.connecting = null
+    const gen = this.generation
+    if (this.connecting && this.connectingGeneration === gen) return this.connecting
+    const previous = this.connecting
+    const task = (async () => {
+      if (previous) {
+        await previous.catch((err) => this.deps.log.warn({ err }, 'stale_connect_failed'))
+        if (gen !== this.generation) return
+      }
+      const pending = this.pendingSave
+      if (pending) {
+        await pending.done
+        if (pending.revoked || pending.failed || !this.hasSession() || this.stopped || gen !== this.generation) {
+          if (!this.hasSession() && !this.linkWindowOpen && this.state !== 'logged_out') this.state = 'awaiting_link'
+          return
+        }
+      }
+      const cleanup = this.cleanup
+      if (cleanup) {
+        await cleanup.done
+        if (this.stopped || gen !== this.generation) return
+        if (!this.hasSession() && !this.linkWindowOpen) {
+          if (this.state !== 'logged_out') this.state = 'awaiting_link'
+          return
+        }
+      }
+      return this.doConnect()
+    })().finally(() => {
+      if (this.connecting === task) this.connecting = null
     })
-    return this.connecting
+    this.connecting = task
+    this.connectingGeneration = gen
+    return task
   }
 
   /**
@@ -271,12 +463,14 @@ export class WhatsAppConnection {
    * loading, before creating and after creating (the lease can be lost across each await).
    * test/ownership-paths.test.ts fails if loadAuth/createSocket/saveCreds/wipe appear anywhere else.
    */
-  private async openSocket(gen: number): Promise<{ sock: SocketLike; auth: AuthStateLike } | null> {
-    const current = () => gen === this.generation && !this.stopped && this.deps.ownsVolume()
+  private async openSocket(gen: number): Promise<{ sock: SocketLike; auth: AuthStateLike; epochDir: string } | null> {
+    const current = () => gen === this.generation && !this.stopped && !this.revocationPending && this.deps.ownsVolume()
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
-    const auth = await this.deps.loadAuth(this.deps.authDir)
+    if (this.revocationPending) throw new LinkError('auth revocation could not be completed')
+    const epochDir = this.ensureEpochDir()
+    const auth = await this.deps.loadAuth(epochDir)
     if (!current()) return null
-    const sock = await this.deps.createSocket(guardAuth(auth, current))
+    const sock = await this.deps.createSocket(guardAuth(auth, current, (err) => this.deps.log.warn({ err }, 'auth_key_write_failed')))
     if (!current()) {
       try {
         sock.end(undefined)
@@ -285,37 +479,108 @@ export class WhatsAppConnection {
       }
       return null
     }
-    return { sock, auth }
+    return { sock, auth, epochDir }
   }
 
   private async doConnect(): Promise<void> {
     const gen = ++this.generation
+    const windowGen = this.windowGeneration
+    const deadline = this.linkWindowUntil
     this.buffer = []
     const opened = await this.openSocket(gen)
-    if (!opened) return
-    const { sock, auth } = opened
-    if (sessionStatus(auth.state.creds) === 'confirmed') {
+    if (!opened || gen !== this.generation || (deadline !== null && (windowGen !== this.windowGeneration || this.now() > deadline))) {
+      if (opened) opened.sock.end(undefined)
+      return
+    }
+    const { sock, auth, epochDir } = opened
+    if (sessionStatus(auth.state.creds) === 'confirmed' && this.confirmedMarkerMatchesAt(epochDir)) {
       this.state = 'connecting'
       this.confirmedGen = gen
+      this.authorizedGen = gen
+      this.persistedConfirmedGen = gen
     }
     this.sock = sock
     this.creds = auth.state.creds
     const live = () => sock === this.sock && gen === this.generation
+    let writes = Promise.resolve()
+    let authorizedSave: { gen: number; revoked: boolean; failed: boolean; outstanding: number; done: Promise<void>; finish: () => void } | null = null
+    const beginPendingSave = () => {
+      let resolveDone!: () => void
+      const done = new Promise<void>((resolve) => { resolveDone = resolve })
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        resolveDone()
+      }
+      authorizedSave = { gen, revoked: false, failed: false, outstanding: 0, done, finish }
+      this.pendingSave = authorizedSave
+    }
     sock.ev.on('creds.update', () => {
       // Never write creds of a dead, refused or foreign-owned socket, nor provisional creds outside a window.
       if (!live() || this.refused || !this.deps.ownsVolume()) return
       const status = sessionStatus(auth.state.creds)
-      if (status === 'confirmed' && this.confirmedGen !== gen) {
+      if (status === 'confirmed' && this.authorizedGen !== gen) {
         // The transition to confirmed must happen before the absolute deadline (clock check, not the timer).
-        if (!this.linkWindowOpen) {
+        if (windowGen !== this.windowGeneration || deadline === null || this.now() > deadline || !this.linkWindowOpen) {
           this.deps.log.warn({ action: 'expired' }, 'pairing_unconfirmed')
           this.expirePending()
           return
         }
         this.confirmedGen = gen
+        this.authorizedGen = gen
+        beginPendingSave()
+        this.state = 'connecting'
       }
       if (status !== 'confirmed' && !this.linkWindowOpen) return
-      auth.saveCreds().catch((err) => this.deps.log.error({ err }, 'creds_save_failed'))
+      if (status === 'confirmed' && (!this.pendingSave || this.pendingSave.gen !== gen)) beginPendingSave()
+      const saveForWrite = status === 'confirmed' ? authorizedSave : null
+      if (saveForWrite) saveForWrite.outstanding++
+      let writeTask!: Promise<void>
+      writeTask = writes.then(async () => {
+        if (this.deps.beforeCredsWrite) await this.deps.beforeCredsWrite()
+        if (!this.deps.ownsVolume()) return
+        const writeStatus = sessionStatus(auth.state.creds)
+        if (writeStatus === 'confirmed') {
+          const pending = this.pendingSave
+          if (pending !== authorizedSave || !pending || pending.revoked || pending.failed || this.authorizedGen !== gen) return
+        } else {
+          if (!live() || !this.linkWindowOpen) return
+        }
+        const file = path.join(epochDir, 'creds.json')
+        const snapshot = (this.deps.serializeCreds ?? ((creds) => JSON.stringify(creds, (key, value) => value instanceof Uint8Array ? { type: 'Buffer', data: Array.from(value) } : value)))(auth.state.creds)
+        const tmp = `${file}.${process.pid}.${gen}.tmp`
+        atomicWrite(file, snapshot)
+        if (writeStatus === 'confirmed' && this.pendingSave === authorizedSave && !authorizedSave?.revoked) {
+          const persistedCreds = JSON.parse(snapshot)
+          const accountHash = createHash('sha256').update(JSON.stringify(persistedCreds.account)).digest('hex')
+          const marker = JSON.stringify({ id: auth.state.creds.me?.id, accountHash })
+          atomicWrite(path.join(epochDir, 'confirmed.json'), marker)
+          this.persistedConfirmedGen = gen
+        }
+      }).catch((err) => {
+        this.deps.log.error({ err }, 'creds_save_failed')
+        if (saveForWrite) {
+          saveForWrite.failed = true
+          saveForWrite.finish()
+        }
+        if (this.authorizedGen === gen && !this.confirmedMarkerMatchesAt(epochDir)) {
+          this.authorizedGen = -1
+          this.confirmedGen = -1
+          if (this.linkWindowUntil !== null) this.closeLinkWindow('stopped')
+          if (this.sock === sock) this.dropSocket()
+          if (this.state !== 'logged_out') this.state = 'awaiting_link'
+        }
+      }).finally(() => {
+        if (saveForWrite) {
+          saveForWrite.outstanding--
+          if (saveForWrite.outstanding === 0) {
+            saveForWrite.finish()
+            if (this.pendingSave === saveForWrite) this.pendingSave = null
+          }
+        }
+      })
+      writes = writeTask
     })
     sock.ev.on('connection.update', (u: any) => {
       if (live()) this.onConnectionUpdate(sock, gen, u)
@@ -339,11 +604,20 @@ export class WhatsAppConnection {
   /** Opens a link window: starts a socket so WhatsApp hands us a QR / accepts a pairing code. */
   async openLinkWindow(): Promise<void> {
     if (!this.deps.ownsVolume()) throw new NotOwnerError()
+    if (this.revocationPending && !this.wipeAuth()) throw new LinkError('auth revocation could not be completed')
+    if (this.pendingSave && !this.pendingSave.revoked) throw new LinkError('a confirmed link is being saved')
+    const cleanup = this.cleanup
+    if (cleanup) {
+      if (!cleanup.failed) throw new LinkError('a refused link is being cleaned up')
+      if (!(await this.retryRefusedCleanup(cleanup))) throw new LinkError('a refused link could not be cleaned up')
+    }
     if (this.state === 'open') throw new LinkError('already linked')
     if (this.linkWindowOpen) throw new LinkError('a link window is already open')
     if (this.hasSession()) throw new LinkError('a saved session exists and is connecting')
-    // Leftovers of an older window are not a session: start the new window from nothing.
-    if (!this.sock) this.discardProvisional()
+    if (this.linkWindowUntil !== null) this.closeLinkWindow('expired')
+    this.generation++
+    this.dropSocket()
+    this.discardProvisional()
     this.refused = null
     this.windowGeneration++
     this.linkWindowUntil = this.now() + LINK_WINDOW_MS
@@ -354,7 +628,16 @@ export class WhatsAppConnection {
       if (wg === this.windowGeneration) this.closeLinkWindow('expired')
     }, LINK_WINDOW_MS)
     this.deps.log.info({ state: this.state }, 'link_window_opened')
-    if (!this.sock) await this.connect()
+    try {
+      await this.connect()
+    } catch (err) {
+      if (wg === this.windowGeneration) {
+        this.closeLinkWindow('stopped')
+        this.dropSocket()
+        if (this.state !== 'logged_out') this.state = 'awaiting_link'
+      }
+      throw err
+    }
   }
 
   closeLinkWindow(reason: 'expired' | 'linked' | 'stopped'): void {
@@ -366,12 +649,14 @@ export class WhatsAppConnection {
     this.qr = null
     this.deps.log.info({ action: reason }, 'link_window_closed')
     // Expiry without a confirmation accepted in time invalidates every pending link.
-    const confirmed = this.hasSession() || this.confirmedGen === this.generation
-    if (reason === 'expired' && this.state !== 'open' && !confirmed) this.expirePending()
+    const confirmed = this.hasSession() || this.confirmedGen === this.generation ||
+      (this.pendingSave !== null && !this.pendingSave.revoked && !this.pendingSave.failed && this.pendingSave.gen === this.authorizedGen)
+    if (reason === 'expired' && this.state !== 'open' && !confirmed && this.authorizedGen !== this.generation) this.expirePending()
   }
 
   /** Ends a pending link: new generation (old callbacks and key writes die), no socket, provisional creds wiped. */
   private expirePending(): void {
+    if (this.authorizedGen === this.generation) return
     if (this.linkWindowUntil !== null) {
       this.clearTimer(this.windowTimer)
       this.windowTimer = null
@@ -419,7 +704,8 @@ export class WhatsAppConnection {
     }
   }
 
-  private refuse(sock: SocketLike, evt: 'account_mismatch' | 'identity_missing' | 'pairing_unconfirmed'): void {
+  private refuse(sock: SocketLike, evt: 'account_mismatch' | 'identity_missing' | 'pairing_unconfirmed', gen = this.generation): void {
+    this.revokePendingSave()
     this.buffer = [] // events of an unverified identity are discarded unseen
     this.generation++
     this.sock = null
@@ -430,16 +716,43 @@ export class WhatsAppConnection {
     if (evt === 'account_mismatch') {
       this.refused = 'account_mismatch'
       this.state = 'logged_out'
-      ;(sock.logout?.('account mismatch') ?? Promise.resolve())
-        .catch(() => {})
-        .finally(() => {
+      const cleanup = { gen, done: Promise.resolve(), failed: false }
+      cleanup.done = (async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            let settled = false
+            let timer: unknown
+            const finish = () => {
+              if (settled) return
+              settled = true
+              this.clearTimer(timer)
+              resolve()
+            }
+            timer = this.setTimer(finish, LOGOUT_TIMEOUT_MS)
+            try {
+              Promise.resolve(sock.logout?.('account mismatch')).then(finish, finish)
+            } catch {
+              finish()
+            }
+          })
+        } catch (err) {
+          this.deps.log.warn({ err }, 'refused_logout_failed')
+        } finally {
           try {
             sock.end(undefined)
           } catch {
             /* ignore */
           }
-          this.wipeAuth()
-        })
+          try {
+            if (!this.wipeAuth(gen)) throw new Error('auth revocation did not complete')
+            if (this.cleanup === cleanup) this.cleanup = null
+          } catch (err) {
+            cleanup.failed = true
+            this.deps.log.error({ err }, 'refused_cleanup_failed')
+          }
+        }
+      })()
+      this.cleanup = cleanup
     } else {
       try {
         sock.end(undefined)
@@ -521,7 +834,12 @@ export class WhatsAppConnection {
       return
     }
     if (action === 'relink') {
-      this.wipeAuth()
+      try {
+        this.wipeAuth()
+      } catch (err) {
+        this.revocationPending = true
+        this.deps.log.error({ err }, 'auth_revoke_failed')
+      }
       this.state = 'logged_out'
       this.me = null
       if (this.linkWindowUntil) this.closeLinkWindow('stopped')
@@ -551,11 +869,34 @@ export class WhatsAppConnection {
   }
 
   /** Removes the session files. Only when WhatsApp says the device was logged out, or a foreign account linked. */
-  private wipeAuth(): void {
-    if (!this.deps.ownsVolume()) return
-    const dir = this.deps.authDir
-    if (!fs.existsSync(dir)) return
-    for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
+  private wipeAuth(cleanupGen?: number): boolean {
+    if (!this.deps.ownsVolume()) return false
+    if (cleanupGen !== undefined && ((this.pendingSave && this.pendingSave.gen > cleanupGen) || this.persistedConfirmedGen > cleanupGen)) return false
+    this.revocationPending = true
+    this.revokePendingSave()
+    try {
+      const oldDir = this.ensureEpochDir()
+      if (!this.deps.ownsVolume()) return false
+      try {
+        atomicWrite(path.join(oldDir, 'REVOKED'), 'revoked')
+      } catch (err) {
+        this.deps.log.error({ err }, 'auth_revoke_failed')
+      }
+      if (!this.deps.ownsVolume()) return false
+      const newId = this.createEpoch()
+      if (!this.deps.ownsVolume()) return false
+      atomicWrite(path.join(this.deps.authDir, 'CURRENT'), newId)
+      if (!this.deps.ownsVolume()) return false
+      this.collectOldEpochs(newId)
+      if (!this.deps.ownsVolume()) return false
+      this.revocationPending = false
+      return true
+    } catch (err) {
+      if (err instanceof NotOwnerError) return false
+      this.deps.log.error({ err }, 'auth_revoke_failed')
+      this.revocationPending = true
+      return false
+    }
   }
 
   async requestPairingCode(phone: string): Promise<string> {

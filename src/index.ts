@@ -2,7 +2,7 @@
 import { flushStray, setStraySink } from './quiet.js'
 import { randomUUID } from 'node:crypto'
 import pino from 'pino'
-import makeWASocket, { Browsers, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import makeWASocket, { Browsers, BufferJSON, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
 import { Store } from './db.js'
 import { baileysLogger, createLogger } from './log.js'
@@ -45,7 +45,11 @@ const conn = new WhatsAppConnection({
   store,
   log,
   ownsVolume: owns,
-  loadAuth: (dir) => useMultiFileAuthState(dir),
+  loadAuth: async (dir) => {
+    const auth = await useMultiFileAuthState(dir)
+    return { state: auth.state, saveCreds: async () => {} }
+  },
+  serializeCreds: (creds) => JSON.stringify(creds, BufferJSON.replacer),
   createSocket: (auth) =>
     makeWASocket({
       auth: { creds: auth.creds as any, keys: makeCacheableSignalKeyStore(auth.keys, waLog) },

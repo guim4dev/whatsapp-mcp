@@ -12,3 +12,4 @@ creds.json
 *.db-*
 *.sqlite
 *.sqlite-*
+.reino/

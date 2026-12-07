@@ -10,7 +10,7 @@ import { TOOL_NAMES, createMcpServer } from '../src/mcp/tools.js'
 import { WhatsAppConnection } from '../src/wa/connection.js'
 import { Ingestor } from '../src/wa/ingest.js'
 import { SendGuard } from '../src/wa/send.js'
-import { ALICE_PN, FakeSocket, GROUP, LINK_TOKEN, MCP_TOKEN, OWNER_PN, captureLogger, fakeAuth, memStore, msg, tmpDir } from './fakes.js'
+import { ALICE_PN, FakeSocket, GROUP, LINK_TOKEN, MCP_TOKEN, OWNER_PN, STRANGER_PN, captureLogger, fakeAuth, memStore, msg, tmpDir } from './fakes.js'
 
 const servers: { close(): void }[] = []
 afterEach(() => {
@@ -268,6 +268,21 @@ describe('/link', () => {
     const html = await ok.text()
     expect(html).toContain('Abrir janela de vínculo')
     expect(html).not.toContain('<svg')
+  })
+
+  it('shows the account mismatch warning while the refused marker remains set', async () => {
+    const b = await boot()
+    b.store.setMeta('account_pn', OWNER_PN)
+    await b.conn.openLinkWindow()
+    const socket = b.sockets[0]!
+    socket.pairSuccess(STRANGER_PN)
+    socket.open(STRANGER_PN)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(socket.loggedOut).toBe(true)
+    expect(b.conn.refused).toBe('account_mismatch')
+    const html = await (await fetch(`${b.base}/link`, { headers: { authorization: basic(LINK_TOKEN) } })).text()
+    expect(html).toContain('Foi vinculada uma conta diferente da conta fixada neste servidor; ela foi desconectada.')
+    expect(html).not.toContain('O aparelho foi deslogado.')
   })
 
   it('open window needs CSRF + same origin; then shows the QR; pairing code works', async () => {

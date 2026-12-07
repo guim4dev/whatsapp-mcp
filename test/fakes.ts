@@ -20,10 +20,12 @@ export const MCP_TOKEN = 'test-mcp-token-0123456789abcdef0123456789abcdef'
 export const LINK_TOKEN = 'test-link-token-fedcba9876543210fedcba9876543210'
 
 export class FakeSocket implements SocketLike {
+  static pairingRequests: { socket: FakeSocket; phone: string }[] = []
   ev = new EventEmitter()
   user: SocketLike['user'] = undefined
   ended = false
   loggedOut = false
+  logoutImpl: () => Promise<void> = async () => {}
   sent: { jid: string; text: string }[] = []
   pairingCalls: string[] = []
   /** The auth creds this socket was created with (set by the test factory), mutated like Baileys does. */
@@ -37,9 +39,11 @@ export class FakeSocket implements SocketLike {
   }
   async logout(): Promise<void> {
     this.loggedOut = true
+    await this.logoutImpl()
   }
   /** Like Baileys 7.0.1 (lib/Socket/socket.js:596-606): writes a PROVISIONAL creds.me before the user confirms. */
   async requestPairingCode(phone: string): Promise<string> {
+    FakeSocket.pairingRequests.push({ socket: this, phone })
     this.pairingCalls.push(phone)
     if (this.creds) {
       this.creds.pairingCode = 'ABCD1234'
@@ -78,8 +82,15 @@ export class FakeSocket implements SocketLike {
   }
 }
 
+export function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
 /** Fake auth loader: stores creds in <dir>/creds.json like useMultiFileAuthState does. */
-export function fakeAuth(registered: boolean) {
+export function fakeAuth(registered: boolean, beforeKeyWrite?: () => Promise<void>) {
   return async (dir: string): Promise<AuthStateLike> => {
     const file = path.join(dir, 'creds.json')
     const creds: any = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { registered }
@@ -89,6 +100,7 @@ export function fakeAuth(registered: boolean) {
       get: async (type: string, ids: string[]) =>
         Object.fromEntries(ids.map((id) => [id, fs.existsSync(keyFile(type, id)) ? JSON.parse(fs.readFileSync(keyFile(type, id), 'utf8')) : undefined])),
       set: async (data: Record<string, Record<string, unknown>>) => {
+        if (beforeKeyWrite) await beforeKeyWrite()
         for (const [type, entries] of Object.entries(data)) {
           for (const [id, value] of Object.entries(entries)) {
             if (value === null || value === undefined) fs.rmSync(keyFile(type, id), { force: true })
