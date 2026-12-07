@@ -1,5 +1,5 @@
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import net, { type AddressInfo } from 'node:net'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -38,20 +38,22 @@ async function boot(opts: { allowSend?: boolean; publicHost?: string | null; lim
   })
   await conn.start()
   const guard = new SendGuard(store, { allowSend: !!opts.allowSend, allowlist: ['self', ALICE_PN], perMinute: 5, perHour: 20, perDay: 50 })
+  const port = await reservePort()
   const server = createHttpServer({
     token: MCP_TOKEN,
     linkToken: LINK_TOKEN,
     publicHost: opts.publicHost ?? null,
     proxySecret: opts.proxy ? PROXY_SECRET : null,
+    localPort: opts.publicHost ? null : port,
     log,
     link: conn,
     limiter: opts.limiter,
     createMcp: () => createMcpServer({ store, conn, guard, timeZone: 'America/Sao_Paulo', sleep: async () => {} }),
   })
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  await new Promise<void>((r) => server.listen(port, '127.0.0.1', r))
   servers.push({ close: () => { conn.stop(); server.close() } })
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  return { base, store, conn, sockets, lines }
+  return { base, port, store, conn, sockets, lines }
 }
 
 async function client(base: string, token = MCP_TOKEN) {
@@ -68,6 +70,31 @@ const call = async (c: Client, name: string, args: Record<string, unknown> = {})
 const INIT = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'raw', version: '1' } } }
 const H = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
 const basic = (secret: string) => `Basic ${Buffer.from(`guima:${secret}`).toString('base64')}`
+
+/** Port picked before the server exists: the local Host check compares against it. */
+function reservePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const port = (probe.address() as AddressInfo).port
+      probe.close(() => resolve(port))
+    })
+  })
+}
+
+/** node:http can set or drop the Host header, which fetch cannot. Resolves with the status code only. */
+function raw(base: string, method: string, p: string, headers: Record<string, string>, body?: string, opts: { noHost?: boolean } = {}): Promise<number> {
+  const u = new URL(base)
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: u.hostname, port: u.port, path: p, method, headers, setHost: !opts.noHost }, (res) => {
+      res.resume()
+      resolve(res.statusCode ?? 0)
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}
 
 async function linkOpen(c: Awaited<ReturnType<typeof boot>>) {
   c.sockets.length = 0
@@ -352,5 +379,59 @@ describe('log redaction over a full flow', () => {
       const obj = JSON.parse(line)
       expect(typeof obj.evt).toBe('string')
     }
+  })
+})
+
+describe('local border (parecer r4081)', () => {
+  const auth = { ...H, authorization: `Bearer ${MCP_TOKEN}` }
+
+  it('without PUBLIC_HOST, Host must be exactly 127.0.0.1:<port> or localhost:<port> (lower case), on every route', async () => {
+    const { base, port } = await boot()
+    const wrongHosts = [`evil.example:${port}`, `127.0.0.1:${port + 1}`, '127.0.0.1', `localhost.:${port}`, `[::1]:${port}`, `192.168.0.10:${port}`]
+    for (const host of wrongHosts) {
+      expect(await raw(base, 'POST', '/mcp', { ...auth, host }, JSON.stringify(INIT)), host).toBe(403)
+      expect(await raw(base, 'GET', '/healthz', { host }), host).toBe(403)
+    }
+    expect(await raw(base, 'POST', '/mcp', auth, JSON.stringify(INIT), { noHost: true })).toBe(403)
+    expect(await raw(base, 'GET', '/healthz', {}, undefined, { noHost: true })).toBe(403)
+    expect(await raw(base, 'POST', '/mcp', { ...auth, host: `LOCALHOST:${port}` }, JSON.stringify(INIT))).toBe(200)
+    expect(await raw(base, 'GET', '/healthz', { host: `localhost:${port}` })).toBe(200)
+  })
+
+  it('/mcp refuses any Origin in local mode (MCP clients send none); /link keeps its Origin rule', async () => {
+    const { base } = await boot()
+    for (const origin of [base, 'https://evil.example', 'null']) {
+      expect(await raw(base, 'POST', '/mcp', { ...auth, origin }, JSON.stringify(INIT)), origin).toBe(403)
+    }
+    expect(await raw(base, 'POST', '/mcp', auth, JSON.stringify(INIT))).toBe(200)
+  })
+
+  it('Sec-Fetch-Site other than same-origin or none is refused before auth on /mcp and /link (r4081 A)', async () => {
+    const { base } = await boot()
+    for (let i = 0; i < 11; i++) expect((await fetch(`${base}/link`, { headers: { 'sec-fetch-site': 'cross-site' } })).status).toBe(403)
+    expect((await fetch(`${base}/mcp`, { method: 'POST', headers: { ...H, authorization: `Bearer ${MCP_TOKEN}`, 'sec-fetch-site': 'same-site' }, body: JSON.stringify(INIT) })).status).toBe(403)
+    // The 11 refusals never reached the limiter: a valid request still passes.
+    expect((await fetch(`${base}/mcp`, { method: 'POST', headers: { ...H, authorization: `Bearer ${MCP_TOKEN}` }, body: JSON.stringify(INIT) })).status).toBe(200)
+    // same-origin and none go on to auth as usual.
+    expect((await fetch(`${base}/link`, { headers: { 'sec-fetch-site': 'same-origin' } })).status).toBe(401)
+    expect((await fetch(`${base}/link`, { headers: { 'sec-fetch-site': 'none', authorization: basic(LINK_TOKEN) } })).status).toBe(200)
+  })
+
+  it('11 refused requests (wrong Host, no Host, Origin on /mcp) do not raise the limiter; a valid request still passes', async () => {
+    const { base } = await boot()
+    const bad = [
+      () => raw(base, 'POST', '/mcp', { ...auth, host: 'evil.example' }, JSON.stringify(INIT)),
+      () => raw(base, 'POST', '/mcp', auth, JSON.stringify(INIT), { noHost: true }),
+      () => raw(base, 'POST', '/mcp', { ...auth, origin: base }, JSON.stringify(INIT)),
+    ]
+    for (let i = 0; i < 11; i++) expect(await bad[i % bad.length]!()).toBe(403)
+    expect(await raw(base, 'POST', '/mcp', auth, JSON.stringify(INIT))).toBe(200)
+  })
+
+  it('control: 11 wrong tokens do reach the limiter, so the test above is not vacuous', async () => {
+    const { base } = await boot()
+    const wrong = { ...H, authorization: 'Bearer wrong' }
+    for (let i = 0; i < 10; i++) expect(await raw(base, 'POST', '/mcp', wrong, '{}')).toBe(401)
+    expect(await raw(base, 'POST', '/mcp', wrong, '{}')).toBe(429)
   })
 })

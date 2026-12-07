@@ -68,6 +68,7 @@ const httpServer = createHttpServer({
   linkToken: config.linkToken,
   publicHost: config.publicHost,
   proxySecret: config.proxySecret,
+  localPort: config.publicHost ? null : config.port,
   log,
   link: conn,
   createMcp: () => createMcpServer({ store, conn, guard, timeZone: config.timeZone }),
@@ -81,8 +82,8 @@ function prune() {
 prune()
 setInterval(prune, 24 * 3600 * 1000).unref()
 
-httpServer.listen(config.port, '0.0.0.0', () => {
-  log.info({ port: config.port, sendEnabled: config.allowSend }, 'listening')
+httpServer.listen(config.port, config.host, () => {
+  log.info({ port: config.port, host: config.host, sendEnabled: config.allowSend }, 'listening')
 })
 
 /**

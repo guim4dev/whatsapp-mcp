@@ -12,6 +12,7 @@ RUN npm run build
 FROM ${NODE_IMAGE}
 ENV NODE_ENV=production \
     DATA_DIR=/data \
+    HOST=0.0.0.0 \
     PORT=3000
 WORKDIR /app
 COPY package.json package-lock.json ./

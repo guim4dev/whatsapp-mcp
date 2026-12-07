@@ -56,12 +56,13 @@ export const EVENTS = new Set([
 const ENUMS: Record<string, Set<string>> = {
   evt: EVENTS,
   state: new Set(['awaiting_link', 'connecting', 'open', 'logged_out']),
+  host: new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '::']),
   action: new Set(['reconnect', 'restart', 'relink', 'stop', 'refuse', 'expired', 'linked', 'stopped']),
   route: new Set(['/healthz', '/mcp', '/link', '/link/open', '/link/pair', 'other']),
   method: new Set(['GET', 'POST', 'DELETE', 'HEAD', 'other']),
   mod: new Set(['baileys', 'console', 'stdout', 'stderr', 'warning']),
   signal: new Set(['SIGTERM', 'SIGINT']),
-  reason: new Set(['proxy', 'https', 'host', 'origin', 'csrf', 'disabled', 'not_allowlisted', 'rate_minute', 'rate_hour', 'rate_day', 'invalid', 'busy', 'stale', 'lease']),
+  reason: new Set(['proxy', 'https', 'host', 'origin', 'fetch_site', 'csrf', 'disabled', 'not_allowlisted', 'rate_minute', 'rate_hour', 'rate_day', 'invalid', 'busy', 'stale', 'lease']),
   event: new Set(['history', 'upsert', 'update', 'delete', 'chats.upsert', 'chats.update', 'chats.delete', 'contacts.upsert', 'contacts.update', 'lid', 'groups.upsert', 'groups.update']),
 }
 

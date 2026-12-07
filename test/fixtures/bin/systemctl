@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# systemctl falso para test/scripts.test.ts: o serviço está ativo, salvo FAKE_ACTIVE_RC.
+printf '%s\0' "$@" >> "$CALLS_DIR/systemctl.argv"
+exit "${FAKE_ACTIVE_RC:-0}"

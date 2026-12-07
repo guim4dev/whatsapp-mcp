@@ -122,7 +122,7 @@ const KEY_PATTERNS: [string, RegExp][] = [
   ['spaced hex >= 16 bytes', /(?:[0-9a-f]{2} ){15}[0-9a-f]{2}/i],
   ['base64 >= 32 bytes', /[A-Za-z0-9+/]{43}=?/],
 ]
-const ALLOWED_KEYS = ['level', 'time', 'evt', 'state', 'action', 'code', 'status', 'route', 'reason', 'port', 'count', 'sendEnabled', 'errType', 'mod', 'signal', 'method', 'event']
+const ALLOWED_KEYS = ['level', 'time', 'evt', 'state', 'action', 'code', 'status', 'route', 'reason', 'port', 'host', 'count', 'sendEnabled', 'errType', 'mod', 'signal', 'method', 'event']
 
 beforeAll(async () => {
   execFileSync(path.join(ROOT, 'node_modules/.bin/tsc'), ['-p', 'tsconfig.build.json'], { cwd: ROOT })
@@ -192,7 +192,7 @@ describe('built server as a process', () => {
     }
     for (const line of out.trim().split('\n')) {
       const o = JSON.parse(line) // every line is structured JSON (no stray stderr text)
-      expect(Object.keys(o).every((k) => ['level', 'time', 'evt', 'state', 'action', 'code', 'status', 'route', 'reason', 'port', 'count', 'sendEnabled', 'errType', 'mod', 'signal', 'method', 'event'].includes(k))).toBe(true)
+      expect(Object.keys(o).every((k) => ALLOWED_KEYS.includes(k))).toBe(true)
     }
     // data files are private
     const mode = (f: string) => (fs.statSync(path.join(dataDir, f)).mode & 0o777).toString(8)

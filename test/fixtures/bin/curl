@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# curl falso para test/scripts.test.ts. Grava argv (NUL) e ambiente em $CALLS_DIR, responde HTML fixo e
+# nunca usa a rede. Honra -o (corpo vai para o arquivo). FAKE_PAIR_FAIL=1 faz o /link/pair responder 4xx.
+n=$(( $(cat "$CALLS_DIR/count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$CALLS_DIR/count"
+printf '%s\0' "$@" > "$CALLS_DIR/$n.argv"
+env > "$CALLS_DIR/$n.env"
+url=""
+for a in "$@"; do url="$a"; done
+out=""
+want=""
+for a in "$@"; do
+  if [ "$want" = K ]; then
+    stat -c %a "$a" > "$CALLS_DIR/$n.kmode"
+    want=""
+  elif [ "$want" = O ]; then
+    out="$a"
+    want=""
+  elif [ "$a" = -K ]; then
+    want=K
+  elif [ "$a" = -o ]; then
+    want=O
+  fi
+  case "$a" in
+    phone@*)
+      f=$(printf '%s' "$a" | sed 's/^phone@//')
+      cp "$f" "$CALLS_DIR/$n.phone"
+      stat -c %a "$f" > "$CALLS_DIR/$n.nmode"
+      ;;
+  esac
+done
+body="$(
+  case "$url" in
+    */healthz) echo '{"ok":true,"state":"awaiting_link"}' ;;
+    */link/pair)
+      if [ -n "$FAKE_PAIR_FAIL" ]; then
+        echo '<p class="warn">Não foi possível: falha sintética</p>'
+        exit 22
+      fi
+      echo '<p>Código de pareamento: <code>ABCD1234</code></p>'
+      ;;
+    */link/open) echo '<p>Janela aberta (sintética)</p>' ;;
+    */link) echo '<form method="post" action="/link/pair"><input type="hidden" name="csrf" value="csrf-sintetico-0011"></form>' ;;
+    *) exit 22 ;;
+  esac
+)"
+status=$?
+if [ -n "$out" ]; then
+  printf '%s\n' "$body" > "$out"
+else
+  printf '%s\n' "$body"
+fi
+exit $status
