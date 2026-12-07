@@ -1,10 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AntiBanGuard } from '../src/wa/antiban.js'
 import { Disconnect, RISK_RECHECK_MS, WhatsAppConnection } from '../src/wa/connection.js'
-import { CONFIRMED_CREDS, FakeSocket, captureLogger, fakeAuth, memStore, tmpDir } from './fakes.js'
+import { FakeSocket, captureLogger, fakeAuth, memStore, seedConfirmedSession, tmpDir } from './fakes.js'
 
 const T0 = 1_700_000_000_000
 const flush = () => new Promise((r) => setImmediate(r))
@@ -18,20 +17,9 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-/** A confirmed session on disk, same layout as test/connection.test.ts. */
-function seedSession(authDir: string) {
-  const epoch = '1700000000000-abcdef0123456789'
-  const dir = path.join(authDir, 'epochs', epoch)
-  fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(authDir, 'CURRENT'), epoch)
-  fs.writeFileSync(path.join(dir, 'creds.json'), JSON.stringify(CONFIRMED_CREDS))
-  const accountHash = createHash('sha256').update(JSON.stringify(CONFIRMED_CREDS.account)).digest('hex')
-  fs.writeFileSync(path.join(dir, 'confirmed.json'), JSON.stringify({ id: CONFIRMED_CREDS.me.id, accountHash }))
-}
-
 function harness(opts: { session?: boolean; antiban?: AntiBanGuard; authDir?: string } = {}) {
   const authDir = opts.authDir ?? path.join(tmpDir(), 'auth')
-  if (opts.session) seedSession(authDir)
+  if (opts.session) seedConfirmedSession(authDir)
   const { log, lines } = captureLogger()
   const sockets: FakeSocket[] = []
   const timers: { fn: () => void; ms: number }[] = []

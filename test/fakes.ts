@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -122,6 +123,17 @@ export function fakeAuth(registered: boolean, beforeKeyWrite?: () => Promise<voi
 export const CONFIRMED_CREDS = { registered: true, me: { id: OWNER_PN }, account: { details: 'c2ludGV0aWNv', accountSignature: 'c2ludGV0aWNv' } }
 /** creds.json after a pairing code was requested but never confirmed: me without account. */
 export const PROVISIONAL_CREDS = { registered: false, pairingCode: 'ABCD1234', me: { id: OWNER_PN, name: '~' } }
+
+/** Writes a confirmed session under authDir, in the layout the connection reads (CURRENT and epochs/<id>). */
+export function seedConfirmedSession(authDir: string): void {
+  const epoch = '1700000000000-abcdef0123456789'
+  const dir = path.join(authDir, 'epochs', epoch)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(authDir, 'CURRENT'), epoch)
+  fs.writeFileSync(path.join(dir, 'creds.json'), JSON.stringify(CONFIRMED_CREDS))
+  const accountHash = createHash('sha256').update(JSON.stringify(CONFIRMED_CREDS.account)).digest('hex')
+  fs.writeFileSync(path.join(dir, 'confirmed.json'), JSON.stringify({ id: CONFIRMED_CREDS.me.id, accountHash }))
+}
 
 export function tmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wamcp-'))
