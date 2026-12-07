@@ -6,7 +6,7 @@ export type Config = {
   /** Shared secret that only the app's nginx adds (X-WA-Proxy-Auth). Required when trustProxy is on. */
   proxySecret: string | null
   publicHost: string | null
-  /** Address to listen on (HOST). Loopback by default; only the local install needs nothing else. */
+  /** Address to listen on (env HOST). Loopback by default: only this machine can connect. */
   host: string
   port: number
   dataDir: string
