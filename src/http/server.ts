@@ -34,6 +34,11 @@ export type HttpDeps = {
    * talking to the backend directly) are refused before anything else. null = no proxy (local/dev).
    */
   proxySecret: string | null
+  /**
+   * Local mode (publicHost null): the port this server listens on. Then every request must carry Host
+   * 127.0.0.1:<port> or localhost:<port> (DNS-rebinding defence), on every route. null = no local Host check.
+   */
+  localPort: number | null
   log: Logger
   link: LinkView
   createMcp: () => McpServer
@@ -147,6 +152,28 @@ export function createHttpServer(deps: HttpDeps): http.Server {
     return origin.toLowerCase() === expectedOrigin(req)
   }
 
+  /** Local mode: the only names this server answers to. null outside local mode (PUBLIC_HOST set or no localPort). */
+  const localNames = deps.publicHost || deps.localPort === null ? null : [`127.0.0.1:${deps.localPort}`, `localhost:${deps.localPort}`]
+
+  /** Local mode: Host must be exactly one of our names (lower case). A request without Host is refused. */
+  const localHostOk = (req: IncomingMessage): boolean =>
+    !localNames || (req.headers.host !== undefined && localNames.includes(req.headers.host.toLowerCase()))
+
+  /** Browsers send Sec-Fetch-Site on every request: only our own page (same-origin) and a typed URL (none) pass. */
+  const fetchSiteOk = (req: IncomingMessage): boolean => {
+    const site = req.headers['sec-fetch-site']
+    return site === undefined || site.toLowerCase() === 'same-origin' || site.toLowerCase() === 'none'
+  }
+
+  /** Refusal decided before auth, without touching the limiter; null when the request may go on. */
+  const earlyRefusal = (req: IncomingMessage, isMcp: boolean): 'host' | 'origin' | 'fetch_site' | null => {
+    if (!hostOk(req)) return 'host'
+    // MCP clients never send Origin; a browser always does on a cross-origin request.
+    if (!originOk(req, false) || (isMcp && localNames !== null && req.headers.origin !== undefined)) return 'origin'
+    if (!fetchSiteOk(req)) return 'fetch_site'
+    return null
+  }
+
   /** Returns true when authorised; otherwise has already written 401/429. Runs before any body is read. */
   const authorize = (req: IncomingMessage, res: ServerResponse, secretValue: string, basic: boolean): boolean => {
     // X-Forwarded-For is trusted only in proxy mode, where proxyCheck already proved the request came via our nginx.
@@ -232,9 +259,16 @@ export function createHttpServer(deps: HttpDeps): http.Server {
     send(res, 404, 'not found')
   }
 
-  const server = http.createServer((req, res) => {
+  // Node answers 400 to an HTTP/1.1 request without Host before any handler runs. Off here, so a missing Host
+  // is refused by our own checks: 403, before auth, without a limiter hit (as any other foreign Host).
+  const server = http.createServer({ requireHostHeader: false }, (req, res) => {
     const path = (req.url ?? '/').split('?')[0] ?? '/'
     const run = async () => {
+      if (!localHostOk(req)) {
+        deps.log.warn({ route: safeRoute(path), reason: 'host' }, 'forbidden')
+        send(res, 403, 'forbidden')
+        return
+      }
       if (path === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
         send(res, 200, JSON.stringify({ ok: true, state: deps.link.state }), 'application/json')
         return
@@ -251,8 +285,9 @@ export function createHttpServer(deps: HttpDeps): http.Server {
         send(res, 403, 'forbidden')
         return
       }
-      if (!hostOk(req) || !originOk(req, false)) {
-        deps.log.warn({ route: safeRoute(path), reason: hostOk(req) ? 'origin' : 'host' }, 'forbidden')
+      const refusal = earlyRefusal(req, isMcp)
+      if (refusal) {
+        deps.log.warn({ route: safeRoute(path), reason: refusal }, 'forbidden')
         send(res, 403, 'forbidden')
         return
       }

@@ -68,6 +68,7 @@ const httpServer = createHttpServer({
   linkToken: config.linkToken,
   publicHost: config.publicHost,
   proxySecret: config.proxySecret,
+  localPort: config.publicHost ? null : config.port,
   log,
   link: conn,
   createMcp: () => createMcpServer({ store, conn, guard, timeZone: config.timeZone }),
