@@ -2,7 +2,7 @@
 
 Servidor MCP pessoal que dá aos agentes do Guima (Claude Code, Hermes, o Reino) **leitura** do WhatsApp
 dele e, com trava, **envio**. O servidor entra como **aparelho vinculado** (o mesmo mecanismo do WhatsApp Web)
-pela biblioteca [Baileys](https://github.com/WhiskeySockets/Baileys) e roda como um app no CapRover.
+pela biblioteca [Baileys](https://github.com/WhiskeySockets/Baileys) e roda nesta máquina como serviço do systemd (seção "Rodar na omarchy (local)").
 
 - Transporte MCP: **Streamable HTTP** em `/mcp` (sem SSE legado), modo sem sessão.
 - Persistência: volume `/data` (sessão do Baileys + banco SQLite com busca de texto FTS5).
@@ -43,6 +43,11 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
   qualquer requisição a `/mcp` e `/link` sem esse segredo: outro container da rede do CapRover que fale direto com
   o app não passa. Só HTTPS (`X-Forwarded-Proto` diferente de `https` → 403). `PUBLIC_HOST` fixa o Host; `Origin`
   diferente de `https://PUBLIC_HOST` → 403. Corpo máximo 1 MB.
+- **Borda local (sem `PUBLIC_HOST`).** O servidor escuta em `HOST` (padrão `127.0.0.1`). Cada pedido precisa de Host
+  exato `127.0.0.1:<PORT>` ou `localhost:<PORT>` (minúsculas), em qualquer rota. Sem Host, ou com outro, sai 403.
+  Na borda local, `/mcp` recusa qualquer cabeçalho `Origin`, porque cliente MCP não envia `Origin`. Cabeçalho
+  `Sec-Fetch-Site` diferente de `same-origin` e de `none` gera 403 em `/mcp` e `/link`. Essas recusas saem antes da
+  autenticação e não contam no limitador de falhas.
 - **Dona única do volume.** Um lease no SQLite garante que só uma instância cria socket, lê, grava ou apaga a
   sessão, pede código de pareamento e envia. Um único ponto do código cria socket, e ele exige o lease antes e
   depois de cada espera. Sem o lease, `/link/open` e `/link/pair` respondem 409. Numa troca de deploy a nova
@@ -82,6 +87,61 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
 
 Quem liga o envio é o Guima, no painel do CapRover (env vars do app), seguido de "Save & Update".
 
+## Rodar na omarchy (local)
+
+O servidor também roda nesta máquina, como serviço de usuário do systemd. Este caminho não usa o CapRover.
+
+**Requisitos:** Linux com `systemd --user` ativo; Node 22.13 ou mais novo no PATH; `git`, `npm`, `curl`, `ss`
+(iproute2) e `systemd-run`. A porta 3210 precisa estar livre. Use `PORT=<porta>` para outra.
+
+**Instalar:**
+
+```bash
+scripts/instalar_local.sh
+```
+
+O script compila o checkout e monta a release em `~/.local/lib/whatsapp-mcp/releases/<sha>`. Depois troca o link
+`current` de forma atômica e mantém só as duas releases mais novas. Cria os tokens em `~/.config/whatsapp-mcp/`
+(modo 600) só se faltarem. Grava o env do serviço e a unit em `~/.config/systemd/user/whatsapp-mcp.service`. Espera
+o `/healthz` por até 90 s. Rodar de novo é seguro: os tokens não mudam e o serviço só reinicia.
+
+**Status:**
+
+```bash
+scripts/status_local.sh
+```
+
+Mostra o estado do serviço, o `/healthz`, o `whatsapp_status` (só estado, envio e contagens) e a memória atual e o
+pico. Acusa quando o node da unit sumiu, por exemplo depois de um upgrade do mise. Nesse caso, rode o instalador de novo.
+
+**Parear (o dono roda):**
+
+```bash
+scripts/parear_local.sh
+```
+
+O script confere se o serviço está em `awaiting_link`, abre a janela de vínculo e pede o número com DDI pelo teclado,
+sem eco. A saída é só o código de 8 caracteres. No celular: WhatsApp > **Aparelhos conectados** > **Conectar um
+aparelho** > **Conectar com número de telefone**. A janela dura 10 minutos.
+
+**Registrar nos clientes MCP:** o endereço é local e o token vem do arquivo. Não cole o token no comando.
+
+```bash
+claude mcp add --transport http whatsapp http://127.0.0.1:3210/mcp \
+  --header "Authorization: Bearer $(cat ~/.config/whatsapp-mcp/mcp-token)"
+```
+
+No Hermes, use `url: http://127.0.0.1:3210/mcp` e, em `headers`, `Authorization: "Bearer <conteúdo de ~/.config/whatsapp-mcp/mcp-token>"`.
+
+**Reverter:**
+
+```bash
+systemctl --user disable --now whatsapp-mcp
+rm -rf ~/.local/share/whatsapp-mcp
+```
+
+Isso desvincula só no servidor. O aparelho segue listado no celular até você removê-lo em **Aparelhos conectados**.
+
 ## Variáveis de ambiente
 
 | Variável | Padrão | Uso |
@@ -90,6 +150,8 @@ Quem liga o envio é o Guima, no painel do CapRover (env vars do app), seguido d
 | `LINK_TOKEN` | obrigatória (≥ 32, diferente) | senha do `/link` |
 | `PUBLIC_HOST` | obrigatória com proxy | host público esperado (o deploy preenche) |
 | `PROXY_SECRET` | obrigatória com proxy (≥ 32) | segredo que só o nginx do app envia (o deploy preenche) |
+| `HOST` | `127.0.0.1` | endereço de escuta; com `PUBLIC_HOST` vazio, a borda local (Host exato) vale |
+| `PORT` | `3000` | porta de escuta (a instalação local usa `3210`) |
 | `DATA_DIR` | `/data` | sessão e banco |
 | `ALLOW_SEND` | `false` | liga o envio |
 | `SEND_ALLOWLIST` | `self` | números separados por vírgula, e `self` |
@@ -98,7 +160,9 @@ Quem liga o envio é o Guima, no painel do CapRover (env vars do app), seguido d
 | `TZ_OUT` | `America/Sao_Paulo` | fuso das datas na saída |
 | `TRUST_PROXY` | `true` | atrás do nginx do app; `false` só para rodar local |
 
-## Deploy no CapRover
+## Alternativa: CapRover (não usada)
+
+Caminho antigo, mantido como referência. Hoje o servidor roda na omarchy.
 
 Pré-requisito: `~/.config/caprover-personal/personal.env` (600) com `CAPROVER_URL` e `CAPROVER_PASSWORD`.
 
@@ -119,6 +183,8 @@ porta 3000, volume `whatsapp-mcp-data` em `/data`, HTTPS forçado, nginx própri
 build leva só arquivos versionados.
 
 ## Vincular o WhatsApp
+
+Na instalação local, use `scripts/parear_local.sh` (seção "Rodar na omarchy (local)"). Os passos abaixo são do CapRover.
 
 1. Abra `https://whatsapp-mcp.<domínio do CapRover>/link`. Usuário: qualquer; senha: o conteúdo de
    `~/.config/whatsapp-mcp/link-token`.
