@@ -1,5 +1,5 @@
 import type { MessageRow } from '../db.js'
-import type { WAContent } from './connection.js'
+import type { SocketLike, WAContent } from './connection.js'
 
 export type MediaFamily = 'image' | 'video' | 'audio' | 'document'
 
@@ -76,6 +76,55 @@ export function asWAContent(content: Record<string, unknown>): WAContent {
 
 /** Raised by a download port when WhatsApp no longer serves the media behind its stored location. */
 export class MediaExpiredError extends Error {}
+
+/** Raised by a download port when a re-sent message has a location that is not safe. */
+export class UnsafeMediaError extends Error {}
+
+/** Downloads one stored media message. `allowReupload` lets the port ask WhatsApp to send expired media again. */
+export type DownloadPort = (msg: any, sock: SocketLike, opts: { allowReupload: boolean }) => Promise<Buffer>
+
+/** True when the media host no longer serves the media: HTTP 404 or 410. Baileys raises it on output.statusCode. */
+export function isExpiredMediaError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false
+  const { output, status } = err as { output?: { statusCode?: unknown }; status?: unknown }
+  return [output?.statusCode, status].some((code) => code === 404 || code === 410)
+}
+
+/**
+ * The download port. `download` reads one message (index.ts wires Baileys). A re-send is asked only when
+ * allowReupload is true, and the re-sent message must have a safe location; it is downloaded once.
+ * Baileys never asks for the re-send on HTTP 404 or 410: it checks a status field that the HTTP error lacks.
+ */
+export function downloadPort(download: (msg: any) => Promise<Buffer>): DownloadPort {
+  return async (msg, sock, { allowReupload }) => {
+    try {
+      return await download(msg)
+    } catch (err) {
+      if (!isExpiredMediaError(err)) throw err
+      if (!allowReupload) throw new MediaExpiredError('media has expired')
+    }
+    const fresh = await resend(sock, msg)
+    const inner: Record<string, any> = fresh?.message ?? {}
+    const kind = Object.keys(inner)[0]
+    if (!kind || !mediaLocationOk(inner[kind] ?? {})) throw new UnsafeMediaError('re-sent media has no safe location')
+    try {
+      return await download(fresh)
+    } catch (err) {
+      if (isExpiredMediaError(err)) throw new MediaExpiredError('media expired again after the re-send')
+      throw err
+    }
+  }
+}
+
+/** Asks WhatsApp to send the media again. Every failure becomes a MediaExpiredError, so no socket detail leaves here. */
+async function resend(sock: SocketLike, msg: unknown): Promise<any> {
+  if (!sock.updateMediaMessage) throw new MediaExpiredError('this socket cannot send media again')
+  try {
+    return await sock.updateMediaMessage(msg)
+  } catch {
+    throw new MediaExpiredError('WhatsApp did not send the media again')
+  }
+}
 
 export type WAMessageKey = { remoteJid: string; id: string; fromMe: boolean; participant?: string }
 

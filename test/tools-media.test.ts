@@ -5,11 +5,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Store } from '../src/db.js'
 import { createMcpServer } from '../src/mcp/tools.js'
-import { UNTRUSTED, readLimiter, type ToolContext } from '../src/mcp/tools-common.js'
+import { ToolError, UNTRUSTED, readLimiter, type ToolContext } from '../src/mcp/tools-common.js'
 import { AntiBanGuard } from '../src/wa/antiban.js'
 import { WhatsAppConnection } from '../src/wa/connection.js'
 import { Ingestor } from '../src/wa/ingest.js'
-import { MediaExpiredError, sniffMedia } from '../src/wa/media.js'
+import { MediaExpiredError, downloadPort, isExpiredMediaError, sniffMedia, type DownloadPort } from '../src/wa/media.js'
 import { OutboxError, readOutboxFile, readOutboxImage } from '../src/wa/outbox.js'
 import { SendGuard } from '../src/wa/send.js'
 import { ALICE_PN, BOB_PN, FakeSocket, GROUP, STRANGER_PN, captureLogger, fakeAuth, memStore, msg, seedConfirmedSession, tmpDir } from './fakes.js'
@@ -128,6 +128,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!()
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
@@ -430,6 +431,20 @@ function seed(store: Store, id: string, type: string, body: Record<string, unkno
 const getMedia = (t: { client: Client }, message_id: string, extra: Record<string, unknown> = {}) => call(t.client, 'get_media', { chat: ALICE, message_id, ...extra })
 const textOf = (r: { content: { type: string; text?: string }[] }) => JSON.parse(r.content[0]!.text ?? '{}') as Record<string, any>
 
+/** Expired media: WhatsApp answers 410 for the old link. A re-send needs ALLOW_SEND, one read token and a safe new link. */
+const FRESH = '/v/t62.7118-24/SYNTH-FRESH.enc'
+const gone = () => Object.assign(new Error('Gone'), { output: { statusCode: 410 } })
+/** A download port that serves the bytes from the fresh link only. Every link it is asked for is recorded. */
+const serving = (asked: string[], bytes: Buffer = PNG) =>
+  downloadPort(async (m) => {
+    const link = m.message.imageMessage.directPath as string
+    asked.push(link)
+    if (link === DIRECT) throw gone()
+    return bytes
+  })
+/** A re-send that answers with the same media at the link `directPath`. */
+const reSend = (directPath: string = FRESH) => vi.fn(async (m: any): Promise<any> => ({ ...m, message: { imageMessage: { ...image, directPath } } }))
+
 describe('get_media returns received media, read only', () => {
   it('keeps the bytes, the caption and the base64 out of the log', async () => {
     const t = await setup({ downloadMedia: async () => PNG })
@@ -568,31 +583,153 @@ describe('get_media returns received media, read only', () => {
     expect(errorOf(await getMedia(t, 'IMG4'))).toMatch(/connecting/)
   })
 
-  it('re-sends expired media only with sending on, through the read limiter, and only to a safe new location', async () => {
+  it('with ALLOW_SEND off, expired media is refused at once: no re-send and no read token', async () => {
     const take = vi.spyOn(readLimiter, 'take')
-    const port = async (m: any, _sock: unknown, reupload?: (m: any) => Promise<any>) => {
-      if (!reupload) throw new MediaExpiredError('expired')
-      await reupload(m)
+    const asked: string[] = []
+    const t = await setup({ allowSend: false, downloadMedia: serving(asked) })
+    seed(t.store, 'EXP0', 'imageMessage', image)
+    expect(errorOf(await getMedia(t, 'EXP0'))).toMatch(/ALLOW_SEND/)
+    expect(t.sock.optionalCalls.filter((c) => c.method === 'updateMediaMessage')).toEqual([])
+    expect(take).not.toHaveBeenCalled()
+    expect(asked).toEqual([DIRECT])
+  })
+
+  it('with ALLOW_SEND on, expired media spends one read token, is re-sent once, and is served from the fresh link', async () => {
+    const take = vi.spyOn(readLimiter, 'take').mockImplementation(() => undefined)
+    const asked: string[] = []
+    const t = await setup({ downloadMedia: serving(asked) })
+    const resent = reSend()
+    t.sock.updateMediaMessage = resent
+    seed(t.store, 'EXP1', 'imageMessage', image)
+    const r = await getMedia(t, 'EXP1')
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(r.content[1]).toEqual({ type: 'image', data: PNG.toString('base64'), mimeType: 'image/png' })
+    expect(take).toHaveBeenCalledTimes(1)
+    expect(take).toHaveBeenCalledWith('reupload')
+    expect(resent).toHaveBeenCalledTimes(1)
+    expect(asked[asked.length - 1]).toBe(FRESH)
+  })
+
+  it('the port is asked for a re-send (allowReupload true) only after one read token is spent', async () => {
+    const take = vi.spyOn(readLimiter, 'take').mockImplementation(() => undefined)
+    const calls: { allowReupload: boolean; tokens: number }[] = []
+    const port: DownloadPort = async (_m, _sock, opts) => {
+      calls.push({ allowReupload: opts.allowReupload, tokens: take.mock.calls.length })
+      if (!opts.allowReupload) throw new MediaExpiredError('expired')
       return PNG
     }
     const t = await setup({ downloadMedia: port })
-    const sock = t.sock as unknown as { updateMediaMessage: (m: unknown) => Promise<unknown> }
-    sock.updateMediaMessage = async () => ({ message: { imageMessage: { directPath: '/v/fresh.enc', mediaKey: MEDIA_KEY } } })
-    seed(t.store, 'EXP1', 'imageMessage', image)
-    expect((await getMedia(t, 'EXP1')).isError).toBe(false)
-    expect(take).toHaveBeenCalledWith('reupload')
+    seed(t.store, 'EXP6', 'imageMessage', image)
+    expect((await getMedia(t, 'EXP6')).isError).toBe(false)
+    expect(calls).toEqual([
+      { allowReupload: false, tokens: 0 },
+      { allowReupload: true, tokens: 1 },
+    ])
+  })
 
-    sock.updateMediaMessage = async () => ({ message: { imageMessage: { directPath: '@evil.example/x' } } })
-    expect(errorOf(await getMedia(t, 'EXP1'))).toMatch(/safe location/)
+  it('media that is still served needs no read token and no re-send', async () => {
+    const take = vi.spyOn(readLimiter, 'take').mockImplementation(() => undefined)
+    const t = await setup({ downloadMedia: async () => PNG })
+    const resent = reSend()
+    t.sock.updateMediaMessage = resent
+    seed(t.store, 'OK1', 'imageMessage', image)
+    expect((await getMedia(t, 'OK1')).isError).toBe(false)
+    expect(take).not.toHaveBeenCalled()
+    expect(resent).not.toHaveBeenCalled()
+  })
 
-    const locked = await setup({ allowSend: false, downloadMedia: port })
-    const lockedSock = locked.sock as unknown as { updateMediaMessage: (m: unknown) => Promise<unknown> }
-    const spy = vi.fn(async () => undefined)
-    lockedSock.updateMediaMessage = spy
-    seed(locked.store, 'EXP2', 'imageMessage', image)
-    expect(errorOf(await getMedia(locked, 'EXP2'))).toMatch(/ALLOW_SEND/)
-    expect(spy).not.toHaveBeenCalled()
-    take.mockRestore()
+  it('when the read limit for re-sends is spent, the media is refused and nothing is re-sent', async () => {
+    vi.spyOn(readLimiter, 'take').mockImplementation(() => {
+      throw new ToolError('read limit reached for reupload: try again in 60 s')
+    })
+    const asked: string[] = []
+    const t = await setup({ downloadMedia: serving(asked) })
+    const resent = reSend()
+    t.sock.updateMediaMessage = resent
+    seed(t.store, 'EXP2', 'imageMessage', image)
+    expect(errorOf(await getMedia(t, 'EXP2'))).toMatch(/read limit reached for reupload/)
+    expect(resent).not.toHaveBeenCalled()
+    expect(asked).toEqual([DIRECT])
+  })
+
+  it('a re-sent location that is not safe is refused, and that link is never downloaded', async () => {
+    vi.spyOn(readLimiter, 'take').mockImplementation(() => undefined)
+    const asked: string[] = []
+    const t = await setup({ downloadMedia: serving(asked) })
+    t.sock.updateMediaMessage = reSend('@evil.example/x')
+    seed(t.store, 'EXP3', 'imageMessage', image)
+    expect(errorOf(await getMedia(t, 'EXP3'))).toMatch(/no safe location/)
+    expect(asked).not.toContain('@evil.example/x')
+  })
+
+  it('expired again after the re-send: one re-send only, and a clear refusal', async () => {
+    vi.spyOn(readLimiter, 'take').mockImplementation(() => undefined)
+    const t = await setup({
+      downloadMedia: downloadPort(async () => {
+        throw gone()
+      }),
+    })
+    const resent = reSend()
+    t.sock.updateMediaMessage = resent
+    seed(t.store, 'EXP4', 'imageMessage', image)
+    expect(errorOf(await getMedia(t, 'EXP4'))).toMatch(/expired and WhatsApp did not send it again/)
+    expect(resent).toHaveBeenCalledTimes(1)
+  })
+
+  it('when WhatsApp refuses the re-send, the caller gets the clear refusal and never the socket error', async () => {
+    vi.spyOn(readLimiter, 'take').mockImplementation(() => undefined)
+    const t = await setup({ downloadMedia: serving([]) })
+    t.sock.updateMediaMessage = vi.fn(async () => {
+      throw new Error('SECRET-SOCKET-DETAIL')
+    })
+    seed(t.store, 'EXP5', 'imageMessage', image)
+    const r = await getMedia(t, 'EXP5')
+    expect(errorOf(r)).toMatch(/did not send it again/)
+    expect(JSON.stringify(r.content)).not.toContain('SECRET-SOCKET-DETAIL')
+  })
+})
+
+describe('isExpiredMediaError: only an HTTP 404 or 410 means the media has expired', () => {
+  it.each<[string, unknown, boolean]>([
+    ['HTTP 410 on the error output, where the download raises it', { output: { statusCode: 410 } }, true],
+    ['HTTP 404 on the error output', { output: { statusCode: 404 } }, true],
+    ['a status field of 410', { status: 410 }, true],
+    ['HTTP 500', { output: { statusCode: 500 } }, false],
+    ['a plain error', new Error('socket hang up'), false],
+    ['nothing at all', undefined, false],
+  ])('%s', (_name, err, expected) => {
+    expect(isExpiredMediaError(err)).toBe(expected)
+  })
+})
+
+describe('downloadPort re-sends expired media only when it is allowed', () => {
+  const wamsg = (directPath: string) => ({ key: { remoteJid: ALICE_PN, id: 'U1', fromMe: false }, message: { imageMessage: { ...image, directPath } } })
+
+  it('rethrows a failure that is not an expiry, and asks for no re-send', async () => {
+    const sock = { updateMediaMessage: vi.fn() }
+    const port = downloadPort(async () => {
+      throw new Error('socket hang up')
+    })
+    await expect(port(wamsg(DIRECT), sock as any, { allowReupload: true })).rejects.toThrow('socket hang up')
+    expect(sock.updateMediaMessage).not.toHaveBeenCalled()
+  })
+
+  it('without allowReupload, an expired link is a MediaExpiredError and no re-send is asked', async () => {
+    const sock = { updateMediaMessage: vi.fn() }
+    const port = downloadPort(async () => {
+      throw gone()
+    })
+    await expect(port(wamsg(DIRECT), sock as any, { allowReupload: false })).rejects.toBeInstanceOf(MediaExpiredError)
+    expect(sock.updateMediaMessage).not.toHaveBeenCalled()
+  })
+
+  it('with allowReupload, the re-sent message is downloaded once, from its new link', async () => {
+    const asked: string[] = []
+    const port = serving(asked, Buffer.from('fresh'))
+    const sock = { updateMediaMessage: reSend() }
+    expect((await port(wamsg(DIRECT), sock as any, { allowReupload: true })).toString()).toBe('fresh')
+    expect(sock.updateMediaMessage).toHaveBeenCalledTimes(1)
+    expect(asked[asked.length - 1]).toBe(FRESH)
   })
 })
 

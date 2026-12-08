@@ -3,7 +3,7 @@ import type { ChatRow, MessageRow, Store } from '../db.js'
 import type { AntiBanGuard } from '../wa/antiban.js'
 import type { Binding, LinkState, SocketLike, WAContent } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
-import { messageKeyOf, type WAMessageKey } from '../wa/media.js'
+import { messageKeyOf, type DownloadPort, type WAMessageKey } from '../wa/media.js'
 import { OutboxError } from '../wa/outbox.js'
 import { SendBlocked, humanDelayMs, type SendGuard, type WriteKind } from '../wa/send.js'
 
@@ -30,8 +30,8 @@ export type ToolContext = {
   /** Folder that send_image reads from. Without it, send_image refuses. */
   outboxDir?: string
   sleep?: (ms: number) => Promise<void>
-  /** Reads the bytes of a media message. index.ts wires Baileys; tests pass a fake. */
-  downloadMedia?: (msg: any, sock: SocketLike) => Promise<Buffer>
+  /** Reads the bytes of a media message through a download port. index.ts wires Baileys (downloadPort); tests pass a fake. */
+  downloadMedia?: DownloadPort
   mediaMaxBytes?: number
   mediaInlineMaxBytes?: number
   allowGroupAdmin?: boolean

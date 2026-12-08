@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { DEFAULT_MEDIA_INLINE_MAX_BYTES, DEFAULT_MEDIA_MAX_BYTES } from '../config.js'
 import { isoInZone } from '../time.js'
 import type { SocketLike } from '../wa/connection.js'
-import { MediaExpiredError, asWAContent, decodeBase64, mediaLocationOk, messageKeyOf, mimeFromName, sniffMedia, type MediaFamily, type Sniffed } from '../wa/media.js'
+import { MediaExpiredError, UnsafeMediaError, asWAContent, decodeBase64, mediaLocationOk, messageKeyOf, mimeFromName, sniffMedia, type DownloadPort, type MediaFamily, type Sniffed, type WAMessageKey } from '../wa/media.js'
 import { readOutboxFile } from '../wa/outbox.js'
 import { MAX_CAPTION, isGroupJid } from '../wa/send.js'
 import { ToolError, UNTRUSTED, readLimiter, replyOptions, requireLinked, requireOpen, resolveChat, wrap, wrapContent, writeGuarded, type ContentBlock, type ToolContext } from './tools-common.js'
@@ -65,21 +65,14 @@ export function registerMediaTools(server: McpServer, ctx: ToolContext): void {
       const meta = row.media_json ? (JSON.parse(row.media_json) as Record<string, any>) : {}
       const declared = typeof meta.size === 'number' ? meta.size : typeof fields.fileLength === 'number' ? fields.fileLength : null
       if (declared !== null && declared > limit) throw new ToolError(`media has ${declared} bytes; the limit for this answer is ${limit} bytes`)
-      const port = ctx.downloadMedia as DownloadPort | undefined
+      const port = ctx.downloadMedia
       if (!port) throw new ToolError('media download is not configured on this server')
-      const reupload = reuploadOf(ctx, sock)
       let bytes: Buffer
       try {
-        bytes = await port({ key: messageKeyOf(row), message: { [raw.kind]: fields } }, sock, reupload)
+        bytes = await downloadStored(ctx, port, { key: messageKeyOf(row), message: { [raw.kind]: fields } }, sock)
       } catch (err) {
         if (err instanceof ToolError) throw err
-        if (err instanceof MediaExpiredError) {
-          throw new ToolError(
-            reupload
-              ? 'media has expired and WhatsApp did not send it again; ask the sender to send it again'
-              : 'media has expired; sending is off (ALLOW_SEND is false), so ask the sender to send it again',
-          )
-        }
+        if (err instanceof UnsafeMediaError) throw new ToolError('re-sent media has no safe location')
         throw new ToolError('could not download the media; try again later') // never the library message: it may carry a URL
       }
       if (bytes.length > limit) throw new ToolError(`media has ${bytes.length} bytes; the limit for this answer is ${limit} bytes`)
@@ -199,24 +192,23 @@ function mediaBlock(type: string, uri: string, mimetype: string, data: string): 
   return { type: 'resource', resource: { uri, mimeType: mimetype, blob: data } }
 }
 
-/** The download port. A third argument, when given, lets the port ask for a re-send of expired media. */
-type Reupload = (msg: any) => Promise<any>
-type DownloadPort = (msg: any, sock: SocketLike, reupload?: Reupload) => Promise<Buffer>
-
 /**
- * The re-send request for expired media. Offered only while ALLOW_SEND is on. Each request spends one read token
- * and must return a message whose stored location is safe.
+ * Downloads one stored media. WhatsApp is asked first with allowReupload false. Only when the media has expired,
+ * and sending is on, is one read token spent and the port asked for a re-send. Every refusal names its cause.
  */
-function reuploadOf(ctx: ToolContext, sock: SocketLike): Reupload | undefined {
-  if (!ctx.guard.enabled) return undefined
-  return async (msg) => {
-    readLimiter.take('reupload')
-    if (!sock.updateMediaMessage) throw new ToolError('re-sending media is not available on this socket')
-    const fresh = await sock.updateMediaMessage(msg)
-    const inner: Record<string, any> = fresh?.message ?? {}
-    const kind = Object.keys(inner)[0]
-    if (!kind || !mediaLocationOk(inner[kind] ?? {})) throw new ToolError('re-sent media has no safe location')
-    return fresh
+async function downloadStored(ctx: ToolContext, port: DownloadPort, msg: { key: WAMessageKey; message: Record<string, unknown> }, sock: SocketLike): Promise<Buffer> {
+  try {
+    return await port(msg, sock, { allowReupload: false })
+  } catch (err) {
+    if (!(err instanceof MediaExpiredError)) throw err
+    if (!ctx.guard.enabled) throw new ToolError('media has expired; sending is off (ALLOW_SEND is false), so ask the sender to send it again')
+    readLimiter.take('reupload') // the re-send is released only after its read token is spent
+    try {
+      return await port(msg, sock, { allowReupload: true })
+    } catch (again) {
+      if (again instanceof MediaExpiredError) throw new ToolError('media has expired and WhatsApp did not send it again; ask the sender to send it again')
+      throw again
+    }
   }
 }
 

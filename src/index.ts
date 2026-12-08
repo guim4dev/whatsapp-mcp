@@ -9,9 +9,10 @@ import { loadConfig } from './config.js'
 import { Store } from './db.js'
 import { baileysLogger, createLogger } from './log.js'
 import { createHttpServer } from './http/server.js'
-import { createMcpServer, type ToolContext } from './mcp/tools.js'
+import { createMcpServer } from './mcp/tools.js'
 import { AntiBanGuard } from './wa/antiban.js'
 import { WhatsAppConnection } from './wa/connection.js'
+import { downloadPort } from './wa/media.js'
 import { SendGuard } from './wa/send.js'
 
 // Session files and the database must never be readable by other users.
@@ -102,16 +103,15 @@ const conn = new WhatsAppConnection({
   },
 })
 
-/** Downloads a received media message; Baileys asks the socket for a fresh link when WhatsApp has expired it. */
+/**
+ * Downloads a received media message. Expired media is sent again only by downloadPort, and only when get_media allows it.
+ * The Baileys type requires a reuploadRequest, so one is given that always refuses: Baileys never re-sends on its own.
+ */
 const mediaLog = pino({ level: 'silent' })
-const downloadMedia: NonNullable<ToolContext['downloadMedia']> = (msg, sock) =>
-  downloadMediaMessage(msg, 'buffer', {}, {
-    logger: mediaLog,
-    reuploadRequest: async (m) => {
-      if (!sock.updateMediaMessage) throw new Error('this socket cannot re-upload media')
-      return sock.updateMediaMessage(m)
-    },
-  })
+const refuseReupload = async () => {
+  throw new Error('media is re-sent only by the download port, when get_media allows it')
+}
+const downloadMedia = downloadPort((msg) => downloadMediaMessage(msg, 'buffer', {}, { logger: mediaLog, reuploadRequest: refuseReupload }))
 
 const httpServer = createHttpServer({
   token: config.token,
