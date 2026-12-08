@@ -196,6 +196,14 @@ describe('media raw and quoted id', () => {
     })
   })
 
+  it('stores uint64 fields as numbers even when they arrive as protobuf Long objects', () => {
+    const long = (n: number) => ({ low: n, high: 0, unsigned: true, toNumber: () => n })
+    const ex = extractContent({
+      imageMessage: { url: 'https://example.invalid/m', mediaKey: new Uint8Array([1]), fileLength: long(1234), mediaKeyTimestamp: long(T) },
+    })
+    expect(ex?.raw).toMatchObject({ fileLength: 1234, mediaKeyTimestamp: T })
+  })
+
   it('text messages have no raw', () => {
     expect(extractContent({ extendedTextMessage: { text: 'oi' } })).not.toHaveProperty('raw')
   })

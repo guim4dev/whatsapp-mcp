@@ -1,5 +1,5 @@
 import type { Logger } from 'pino'
-import { chatKind, type Store } from '../db.js'
+import { chatKind, type MediaRaw, type Store } from '../db.js'
 
 /**
  * Converts Baileys events into rows in our own store. Pure data mapping: no socket, no network.
@@ -45,6 +45,12 @@ export type ContactLike = {
 
 export type LidMappingLike = { lid: string; pn: string }
 
+/** A messages.reaction entry: `key` is the reacted message; `reaction.key` is the key of the reaction message. */
+export type ReactionEventLike = {
+  key: WAKeyLike
+  reaction: { text?: string | null; key?: WAKeyLike | null; senderTimestampMs?: Longish }
+}
+
 export const PROTOCOL_REVOKE = 0
 export const PROTOCOL_MESSAGE_EDIT = 14
 export const STUB_REVOKE = 1
@@ -89,13 +95,21 @@ const MEDIA_TYPES: Record<string, string> = {
   ptvMessage: 'video',
 }
 
-export type Extracted = { type: string; text: string | null; media: Record<string, unknown> | null }
+/** Submessage fields kept for a later download. The thumbnail and every other field are never kept. */
+const MEDIA_RAW_FIELDS = ['url', 'directPath', 'mediaKey', 'fileSha256', 'fileEncSha256', 'fileLength', 'mimetype', 'fileName', 'mediaKeyTimestamp'] as const
+
+export type Extracted = { type: string; text: string | null; media: Record<string, unknown> | null; raw?: MediaRaw }
+
+/** The key of the content in an unwrapped message: the first key that is not skipped and not empty. */
+function contentKey(m: Record<string, any>): string | undefined {
+  return Object.keys(m).find((k) => !SKIP_TYPES.has(k) && m[k] !== null && m[k] !== undefined)
+}
 
 /** Returns null for content we do not store (reactions, key distribution, protocol messages). */
 export function extractContent(message: Record<string, any> | null | undefined): Extracted | null {
   const m = unwrap(message)
   if (!m) return null
-  const key = Object.keys(m).find((k) => !SKIP_TYPES.has(k) && m[k] !== null && m[k] !== undefined)
+  const key = contentKey(m)
   if (!key || key === 'protocolMessage') return null
   const body = m[key]
   if (key === 'conversation') return { type: 'text', text: String(body), media: null }
@@ -112,7 +126,7 @@ export function extractContent(message: Record<string, any> | null | undefined):
     if (body?.fileName) media.fileName = body.fileName
     if (body?.pageCount) media.pages = body.pageCount
     const caption = body?.caption ?? null
-    return { type: MEDIA_TYPES[key] as string, text: caption, media }
+    return { type: MEDIA_TYPES[key] as string, text: caption, media, raw: mediaRawOf(key, body) }
   }
   if (key === 'locationMessage' || key === 'liveLocationMessage') {
     return { type: 'location', text: [body?.name, body?.address].filter(Boolean).join(' — ') || null, media: null }
@@ -127,6 +141,26 @@ export function extractContent(message: Record<string, any> | null | undefined):
   if (key === 'listResponseMessage') return { type: 'text', text: body?.title ?? null, media: null }
   if (key === 'templateButtonReplyMessage') return { type: 'text', text: body?.selectedDisplayText ?? null, media: null }
   return { type: key.replace(/Message$/, ''), text: null, media: null }
+}
+
+/** Download fields of a media submessage, plus its kind. Absent fields are left out; uint64 fields become plain numbers. */
+function mediaRawOf(kind: string, body: Record<string, any> | null | undefined): MediaRaw {
+  const raw: MediaRaw = { kind }
+  for (const f of MEDIA_RAW_FIELDS) {
+    const v = body?.[f]
+    if (v === undefined || v === null) continue
+    raw[f] = f === 'fileLength' || f === 'mediaKeyTimestamp' ? toNum(v) : v
+  }
+  return raw
+}
+
+/** Id of the message this one replies to: contextInfo.stanzaId of a text or media submessage. */
+function quotedIdOf(message: Record<string, any> | null | undefined): string | null {
+  const m = unwrap(message)
+  const key = m ? contentKey(m) : undefined
+  if (!m || !key || !(key === 'extendedTextMessage' || MEDIA_TYPES[key])) return null
+  const stanza = m[key]?.contextInfo?.stanzaId
+  return typeof stanza === 'string' && stanza ? stanza : null
 }
 
 function isLid(jid: string | null | undefined): jid is string {
@@ -233,6 +267,11 @@ export class Ingestor {
       this.protocol(chatJid, proto, toNum(m.messageTimestamp) ?? 0)
       return
     }
+    if (content?.reactionMessage) {
+      const r = content.reactionMessage
+      if (r.key?.id) this.storeReaction(m.key, r.key.id, r, toNum(m.messageTimestamp))
+      return
+    }
     if (m.messageStubType === STUB_REVOKE) {
       this.store.markDeleted(chatJid, id)
       return
@@ -252,6 +291,8 @@ export class Ingestor {
       type: ex.type,
       text: ex.text,
       media: ex.media,
+      mediaRaw: ex.raw ?? null,
+      quotedId: quotedIdOf(m.message),
     })
     if (!fromMe && sender && m.pushName && chatKind(sender) === 'user') {
       this.store.upsertContact({ jid: sender, notify: m.pushName })
@@ -268,6 +309,25 @@ export class Ingestor {
       const ex = extractContent(proto.editedMessage)
       this.store.markEdited(chatJid, target, ex?.text ?? null, toNum(proto.timestampMs) ? Math.floor((toNum(proto.timestampMs) as number) / 1000) : ts)
     }
+  }
+
+  /** Stores one reaction. `ownKey` is the key of the reaction message; `targetId` is the id of the message it reacts to. */
+  private storeReaction(ownKey: WAKeyLike, targetId: string, reaction: { text?: string | null; senderTimestampMs?: Longish }, fallbackTs?: number | null): void {
+    const chatJid = normalizeJid(ownKey.remoteJid)
+    if (!chatJid || chatJid === 'status@broadcast') return
+    const sender = ownKey.fromMe ? 'me' : normalizeJid(ownKey.participant) ?? chatJid
+    const sentMs = toNum(reaction.senderTimestampMs)
+    const ts = sentMs !== null ? Math.floor(sentMs / 1000) : fallbackTs ?? Math.floor(Date.now() / 1000)
+    this.store.upsertReaction({ chatJid, msgId: targetId, sender, emoji: reaction.text || null, ts })
+  }
+
+  /** messages.reaction: `key` is the reacted message; `reaction.key` is the key of the reaction message. */
+  onReactions(items: ReactionEventLike[]): void {
+    this.store.transaction(() => {
+      for (const { key, reaction } of items) {
+        if (key?.id && reaction?.key) this.storeReaction(reaction.key, key.id, reaction)
+      }
+    })
   }
 
   /** messages.update: edits and revokes arrive here as partial updates. */
@@ -323,6 +383,7 @@ export class Ingestor {
     ev.on('lid-mapping.update', safe('lid', (a) => this.onLidMapping(Array.isArray(a) ? a : [a])))
     ev.on('groups.upsert', safe('groups.upsert', (a) => this.onGroups(a)))
     ev.on('groups.update', safe('groups.update', (a) => this.onGroups(a)))
+    ev.on('messages.reaction', safe('messages.reaction', (a) => this.onReactions(a)))
   }
 
   onGroups(groups: { id?: string | null; subject?: string | null; owner?: string | null; desc?: string | null; size?: number | null; participants?: { id: string; admin?: string | null }[] }[]): void {
