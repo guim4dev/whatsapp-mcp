@@ -65,6 +65,18 @@ export function backoffMs(attempt: number, random = Math.random): number {
   return Math.round(base * (0.8 + 0.4 * random()))
 }
 
+/**
+ * What a write sends. Media is a Buffer only: a URL, a path or an object does not type-check here,
+ * and assertSafeContent refuses the same at runtime.
+ */
+export type WAContent =
+  | { text: string; mentions?: string[] }
+  | { image: Buffer; mimetype: string; caption?: string }
+  | { video: Buffer; mimetype: string; caption?: string }
+  | { audio: Buffer; mimetype: string; ptt?: boolean }
+  | { document: Buffer; mimetype: string; fileName?: string; caption?: string }
+  | { sticker: Buffer; mimetype?: string }
+
 /** Minimal surface of a Baileys socket that we use. Real sockets satisfy it; tests pass a fake. */
 export type SocketLike = {
   ev: { on(event: string, fn: (arg: any) => void): void }
@@ -72,12 +84,19 @@ export type SocketLike = {
   end(err?: Error): void
   logout?(msg?: string): Promise<void>
   requestPairingCode(phone: string): Promise<string>
-  sendMessage(
-    jid: string,
-    content: { text: string; mentions?: string[] } | { image: Buffer; mimetype: string; caption?: string },
-  ): Promise<{ key?: { id?: string | null } } | undefined>
+  sendMessage(jid: string, content: WAContent, options?: { quoted?: any }): Promise<{ key?: { id?: string | null } } | undefined>
   groupMetadata(jid: string): Promise<{ id: string; subject?: string; owner?: string; desc?: string; size?: number; participants: { id: string; admin?: string | null; lid?: string | null; phoneNumber?: string | null }[] }>
   groupFetchAllParticipating?(): Promise<Record<string, any>>
+  /** Optional calls for the tools that come later. The test fake records each call. */
+  readMessages?(keys: any[]): Promise<unknown>
+  chatModify?(mod: any, jid: string): Promise<unknown>
+  profilePictureUrl?(jid: string, type?: 'image' | 'preview'): Promise<string | undefined>
+  fetchStatus?(...jids: string[]): Promise<unknown>
+  getBusinessProfile?(jid: string): Promise<unknown>
+  sendPresenceUpdate?(type: string, jid?: string): Promise<unknown>
+  groupCreate?(subject: string, participants: string[]): Promise<unknown>
+  groupParticipantsUpdate?(jid: string, participants: string[], action: 'add' | 'remove' | 'promote' | 'demote'): Promise<unknown>
+  updateMediaMessage?(msg: any): Promise<any>
 }
 
 export type AuthStateLike = {

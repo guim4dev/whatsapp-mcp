@@ -4,12 +4,12 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import pino from 'pino'
-import makeWASocket, { Browsers, BufferJSON, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import makeWASocket, { Browsers, BufferJSON, downloadMediaMessage, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
 import { Store } from './db.js'
 import { baileysLogger, createLogger } from './log.js'
 import { createHttpServer } from './http/server.js'
-import { createMcpServer } from './mcp/tools.js'
+import { createMcpServer, type ToolContext } from './mcp/tools.js'
 import { AntiBanGuard } from './wa/antiban.js'
 import { WhatsAppConnection } from './wa/connection.js'
 import { SendGuard } from './wa/send.js'
@@ -102,6 +102,17 @@ const conn = new WhatsAppConnection({
   },
 })
 
+/** Downloads a received media message; Baileys asks the socket for a fresh link when WhatsApp has expired it. */
+const mediaLog = pino({ level: 'silent' })
+const downloadMedia: NonNullable<ToolContext['downloadMedia']> = (msg, sock) =>
+  downloadMediaMessage(msg, 'buffer', {}, {
+    logger: mediaLog,
+    reuploadRequest: async (m) => {
+      if (!sock.updateMediaMessage) throw new Error('this socket cannot re-upload media')
+      return sock.updateMediaMessage(m)
+    },
+  })
+
 const httpServer = createHttpServer({
   token: config.token,
   linkToken: config.linkToken,
@@ -110,7 +121,19 @@ const httpServer = createHttpServer({
   localPort: config.publicHost ? null : config.port,
   log,
   link: conn,
-  createMcp: () => createMcpServer({ store, conn, guard, antiban, timeZone: config.timeZone, outboxDir: outboxDir() }),
+  createMcp: () =>
+    createMcpServer({
+      store,
+      conn,
+      guard,
+      antiban,
+      timeZone: config.timeZone,
+      outboxDir: outboxDir(),
+      downloadMedia,
+      mediaMaxBytes: config.mediaMaxBytes,
+      mediaInlineMaxBytes: config.mediaInlineMaxBytes,
+      allowGroupAdmin: config.allowGroupAdmin,
+    }),
 })
 
 function prune() {

@@ -6,7 +6,7 @@ import path from 'node:path'
 import { Writable } from 'node:stream'
 import { Store } from '../src/db.js'
 import { createLogger } from '../src/log.js'
-import type { AuthStateLike, SocketLike } from '../src/wa/connection.js'
+import type { AuthStateLike, SocketLike, WAContent } from '../src/wa/connection.js'
 
 // Synthetic identities only. None of these numbers belong to real people.
 export const OWNER_PN = '5500000000001@s.whatsapp.net'
@@ -29,6 +29,10 @@ export class FakeSocket implements SocketLike {
   logoutImpl: () => Promise<void> = async () => {}
   sent: { jid: string; text: string; mentions?: string[] }[] = []
   sentImages: { jid: string; bytes: number; mimetype: string; caption?: string }[] = []
+  /** Every sendMessage call, in order: jid, content and options as the code passed them. */
+  sendCalls: { jid: string; content: WAContent; options?: { quoted?: any } }[] = []
+  /** Every optional socket call, in order. The fake only records it. */
+  optionalCalls: { method: string; args: unknown[] }[] = []
   pairingCalls: string[] = []
   /** The auth creds this socket was created with (set by the test factory), mutated like Baileys does. */
   creds: Record<string, any> | null = null
@@ -62,19 +66,54 @@ export class FakeSocket implements SocketLike {
       this.emit('creds.update', this.creds)
     }
   }
-  async sendMessage(jid: string, content: { text: string; mentions?: string[] } | { image: Buffer; mimetype: string; caption?: string }) {
+  async sendMessage(jid: string, content: WAContent, options?: { quoted?: any }) {
+    this.sendCalls.push({ jid, content, options })
     if ('image' in content) {
       this.sentImages.push({ jid, bytes: content.image.length, mimetype: content.mimetype, caption: content.caption })
       return this.sendImpl(jid, content.caption ?? '')
     }
-    this.sent.push(content.mentions ? { jid, text: content.text, mentions: content.mentions } : { jid, text: content.text })
-    return this.sendImpl(jid, content.text)
+    if ('text' in content) {
+      this.sent.push(content.mentions ? { jid, text: content.text, mentions: content.mentions } : { jid, text: content.text })
+      return this.sendImpl(jid, content.text)
+    }
+    return this.sendImpl(jid, '')
   }
   async groupMetadata(jid: string) {
     return { id: jid, subject: 'Grupo Teste', desc: 'descricao sintetica', participants: [{ id: OWNER_PN, admin: 'admin' }, { id: ALICE_PN }] }
   }
   async groupFetchAllParticipating() {
     return { [GROUP]: { id: GROUP, subject: 'Grupo Teste', size: 2, participants: [{ id: OWNER_PN, admin: 'admin' }, { id: ALICE_PN }] } }
+  }
+  readMessages(keys: any[]) {
+    return this.note('readMessages', [keys])
+  }
+  chatModify(mod: any, jid: string) {
+    return this.note('chatModify', [mod, jid])
+  }
+  profilePictureUrl(jid: string, type?: 'image' | 'preview') {
+    return this.note('profilePictureUrl', [jid, type])
+  }
+  fetchStatus(...jids: string[]) {
+    return this.note('fetchStatus', jids)
+  }
+  getBusinessProfile(jid: string) {
+    return this.note('getBusinessProfile', [jid])
+  }
+  sendPresenceUpdate(type: string, jid?: string) {
+    return this.note('sendPresenceUpdate', [type, jid])
+  }
+  groupCreate(subject: string, participants: string[]) {
+    return this.note('groupCreate', [subject, participants])
+  }
+  groupParticipantsUpdate(jid: string, participants: string[], action: 'add' | 'remove' | 'promote' | 'demote') {
+    return this.note('groupParticipantsUpdate', [jid, participants, action])
+  }
+  updateMediaMessage(msg: any) {
+    return this.note('updateMediaMessage', [msg])
+  }
+  private note(method: string, args: unknown[]): Promise<undefined> {
+    this.optionalCalls.push({ method, args })
+    return Promise.resolve(undefined)
   }
   emit(event: string, arg: unknown) {
     this.ev.emit(event, arg)

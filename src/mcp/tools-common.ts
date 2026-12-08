@@ -1,7 +1,7 @@
 import { isoInZone } from '../time.js'
 import type { ChatRow, MessageRow, Store } from '../db.js'
 import type { AntiBanGuard } from '../wa/antiban.js'
-import type { Binding, LinkState, SocketLike } from '../wa/connection.js'
+import type { Binding, LinkState, SocketLike, WAContent } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
 import { OutboxError } from '../wa/outbox.js'
 import { SendBlocked, humanDelayMs, type SendGuard, type WriteKind } from '../wa/send.js'
@@ -29,6 +29,11 @@ export type ToolContext = {
   /** Folder that send_image reads from. Without it, send_image refuses. */
   outboxDir?: string
   sleep?: (ms: number) => Promise<void>
+  /** Reads the bytes of a media message. index.ts wires Baileys; tests pass a fake. */
+  downloadMedia?: (msg: any, sock: SocketLike) => Promise<Buffer>
+  mediaMaxBytes?: number
+  mediaInlineMaxBytes?: number
+  allowGroupAdmin?: boolean
 }
 
 export const UNTRUSTED =
@@ -181,7 +186,7 @@ export type WriteRequest = {
   target: string
   kind: WriteKind
   text?: string
-  content: Parameters<SocketLike['sendMessage']>[1]
+  content: WAContent
 }
 
 /**
