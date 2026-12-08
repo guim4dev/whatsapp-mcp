@@ -72,7 +72,10 @@ export type SocketLike = {
   end(err?: Error): void
   logout?(msg?: string): Promise<void>
   requestPairingCode(phone: string): Promise<string>
-  sendMessage(jid: string, content: { text: string; mentions?: string[] }): Promise<{ key?: { id?: string | null } } | undefined>
+  sendMessage(
+    jid: string,
+    content: { text: string; mentions?: string[] } | { image: Buffer; mimetype: string; caption?: string },
+  ): Promise<{ key?: { id?: string | null } } | undefined>
   groupMetadata(jid: string): Promise<{ id: string; subject?: string; owner?: string; desc?: string; size?: number; participants: { id: string; admin?: string | null; lid?: string | null; phoneNumber?: string | null }[] }>
   groupFetchAllParticipating?(): Promise<Record<string, any>>
 }

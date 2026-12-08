@@ -24,6 +24,7 @@ Versões: `@whiskeysockets/baileys` 7.0.1, `@modelcontextprotocol/sdk` 1.32.2, N
 | `find_contact` | Nome ou número para JID/LID. |
 | `list_groups` / `get_group` | Grupos e participantes. |
 | `send_message` | **Travada.** Um texto para um número ou um grupo da allowlist, com menção opcional. Ver "Envio". |
+| `send_image` | **Travada.** Uma imagem PNG ou JPEG (até 5 MB), com legenda opcional, para um número. Lê só um nome de arquivo da pasta `<DATA_DIR>/outbox` (sem caminho, sem symlink). Mesma trava, allowlist e limites do `send_message`. |
 
 Saída em JSON. Datas em ISO 8601 no fuso `America/Sao_Paulo` (ex.: `2026-12-03T17:00:00-03:00`).
 Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a v1.1.

@@ -29,6 +29,8 @@ const EXPECTED = [
   'index.ts :: <top> :: makeWASocket',
   'index.ts :: <top> :: useMultiFileAuthState',
   'mcp/tools.ts :: <top> :: sockSend',
+  // send_image: same guard.run (lease, verified link, quota) as send_message
+  'mcp/tools.ts :: <top> :: sockSend',
   'wa/connection.ts :: doConnect :: openSocket',
   'wa/connection.ts :: ensureEpochDir :: authPointer',
   'wa/connection.ts :: doConnect :: credsWriter',
