@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Proxy do MCP do WhatsApp na tailnet: 100.98.172.5:3211 -> 127.0.0.1:3210.
-O bridge so escuta loopback e recusa Host que nao seja local; este proxy reescreve o Host e repassa
-o Authorization (o Bearer do MCP continua obrigatorio). Serve o Mac e outras maquinas da tailnet.
-Nunca exponha em 0.0.0.0: so a tailnet."""
-import http.server, socketserver, urllib.error, urllib.request
+"""Proxy do MCP do WhatsApp para a tailnet.
 
-BIND = ('100.98.172.5', 3211)
-UP = 'http://127.0.0.1:3210'
+Escuta em PROXY_BIND (IP:porta, ex.: <ip-da-tailnet>:3211) e repassa cada pedido para UPSTREAM
+(padrão http://127.0.0.1:3210). O bridge só escuta loopback e recusa Host que não seja local; este
+proxy reescreve o Host e repassa o Authorization. O Bearer do MCP continua obrigatório.
+Nunca use 0.0.0.0 nem :: em PROXY_BIND: só a tailnet deve alcançar o proxy.
+"""
+import http.server
+import ipaddress
+import os
+import socket
+import socketserver
+import sys
+import urllib.error
+import urllib.request
+
+UPSTREAM_PADRAO = 'http://127.0.0.1:3210'
+UP = os.environ.get('UPSTREAM', '').strip() or UPSTREAM_PADRAO
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -42,5 +52,29 @@ class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+def ler_bind(valor):
+    """Devolve (ip, porta) de PROXY_BIND. Recusa valor vazio, nome de máquina, curinga e porta inválida."""
+    if not valor:
+        raise ValueError('PROXY_BIND não definido. Use IP:porta da tailnet, ex.: PROXY_BIND=<ip-da-tailnet>:3211')
+    host, sep, porta = valor.rpartition(':')
+    if not sep or not host:
+        raise ValueError('PROXY_BIND precisa ser IP:porta, ex.: <ip-da-tailnet>:3211')
+    try:
+        ip = ipaddress.ip_address(host.strip('[]'))
+    except ValueError:
+        raise ValueError('PROXY_BIND precisa de um IP literal, não de nome de máquina')
+    if ip.is_unspecified:
+        raise ValueError('PROXY_BIND não pode ser 0.0.0.0 nem ::, pois escutaria em todas as interfaces')
+    if not porta.isdigit() or not 1 <= int(porta) <= 65535:
+        raise ValueError('a porta de PROXY_BIND precisa estar entre 1 e 65535')
+    return ip, int(porta)
+
+
 if __name__ == '__main__':
-    S(BIND, H).serve_forever()
+    try:
+        ip, porta = ler_bind(os.environ.get('PROXY_BIND', '').strip())
+    except ValueError as erro:
+        print(f'proxy-tailnet: {erro}', file=sys.stderr)
+        sys.exit(2)
+    S.address_family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    S((str(ip), porta), H).serve_forever()
