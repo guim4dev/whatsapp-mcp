@@ -228,6 +228,15 @@ describe('media raw and quoted id', () => {
     expect(s.counts().messages).toBe(1)
   })
 
+  it('an upsert without raw keeps the stored raw', () => {
+    const s = memStore()
+    new Ingestor(s).onMessages([
+      { key: { remoteJid: ALICE_PN, id: 'I3', fromMe: false }, message: { imageMessage: { url: 'https://example.invalid/m', mediaKey: new Uint8Array([3]) } }, messageTimestamp: T },
+    ])
+    s.upsertMessage({ chatJid: ALICE_PN, id: 'I3', fromMe: false, sender: ALICE_PN, ts: T, type: 'image', text: null })
+    expect(s.getMediaRaw([ALICE_PN], 'I3')?.kind).toBe('imageMessage')
+  })
+
   it('quoted_id comes from contextInfo.stanzaId of text and media, and a later upsert without it keeps it', () => {
     const s = memStore()
     const ing = new Ingestor(s)
@@ -319,9 +328,10 @@ describe('reactions', () => {
     ing.onMessages([reactionUpsert(GROUP, 'R1', 'G1', '👍', { participant: ALICE_PN })])
     // Baileys 7.0.1 (process-message.js): key = target message; reaction = reaction message (its own key, text, senderTimestampMs).
     ev.emit('messages.reaction', [
-      { key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: OWNER_PN }, reaction: { text: '❤️', key: { remoteJid: GROUP, id: 'R2', fromMe: false, participant: ALICE_PN }, senderTimestampMs: T * 1000 } },
+      { key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: OWNER_PN }, reaction: { text: '❤️', key: { remoteJid: GROUP, id: 'R2', fromMe: false, participant: ALICE_PN }, senderTimestampMs: (T + 7) * 1000 } },
     ])
     expect(s.getReactions([GROUP], ['G1'])).toEqual([{ msg_id: 'G1', sender: ALICE_PN, emoji: '❤️' }])
+    expect((s.db.prepare("SELECT ts FROM reactions WHERE msg_id = 'G1'").get() as { ts: number }).ts).toBe(T + 7)
   })
 
   it('reads reactions through the LID alias of the chat', () => {
