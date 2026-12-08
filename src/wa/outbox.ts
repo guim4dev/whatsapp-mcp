@@ -17,9 +17,15 @@ export function readOutboxImage(dir: string, file: string): OutboxImage {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(file) || file.includes('..')) {
     throw new OutboxError('file must be a plain file name in the outbox folder (letters, digits, dot, dash, underscore)')
   }
-  const dirStat = fs.lstatSync(dir)
-  if (!dirStat.isDirectory()) throw new OutboxError('outbox is not a directory')
-  const base = fs.realpathSync(dir)
+  let base: string
+  try {
+    const dirStat = fs.lstatSync(dir)
+    if (!dirStat.isDirectory()) throw new OutboxError('outbox is not a directory')
+    base = fs.realpathSync(dir)
+  } catch (err) {
+    if (err instanceof OutboxError) throw err
+    throw new OutboxError('outbox is not a directory')
+  }
   const full = path.join(base, file)
   // O_NOFOLLOW + fstat no descritor: fecha a corrida entre o lstat e o read (r4170 ALTA 1). Um symlink
   // plantado depois da checagem não é seguido; o tamanho/tipo vêm do arquivo aberto, não do caminho.
