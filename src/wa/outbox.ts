@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024
-export const MAX_CAPTION = 1024
 
 export class OutboxError extends Error {}
 

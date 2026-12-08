@@ -6,8 +6,8 @@ import { isoInZone, parseWhen } from '../time.js'
 import type { AntiBanGuard } from '../wa/antiban.js'
 import type { Binding, LinkState, SocketLike } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
-import { MAX_CAPTION, OutboxError, readOutboxImage } from '../wa/outbox.js'
-import { SendBlocked, type SendGuard, humanDelayMs, isGroupJid } from '../wa/send.js'
+import { OutboxError, readOutboxImage } from '../wa/outbox.js'
+import { MAX_CAPTION, SendBlocked, type SendGuard, humanDelayMs, isGroupJid } from '../wa/send.js'
 
 export const VERSION = '0.1.0'
 
@@ -364,7 +364,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
       const mentions = await checkMentions(sock0, canonical, a.text, a.mentions)
       // Antiban runs before guard.run: a risk, throttle, timelock or warm-up block spends no daily quota.
       const pacing = antiban ? await antiban.beforeSend(canonical, a.text) : 0
-      const { jid, result } = await guard.run(a.to, a.text, conn, Math.max(humanDelayMs(), pacing), sleep, async (target) => {
+      const { jid, result } = await guard.run(a.to, { kind: 'text', text: a.text }, conn, Math.max(humanDelayMs(), pacing), sleep, async (target) => {
         const sock = requireOpen() // guard.run already re-checked that the verified link did not change
         try {
           return await sock.sendMessage(target, mentions ? { text: a.text, mentions } : { text: a.text })
@@ -398,7 +398,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
       const image = readOutboxImage(ctx.outboxDir, a.file)
       requireOpen()
       const pacing = antiban ? await antiban.beforeSend(canonical, label) : 0
-      const { jid, result } = await guard.run(a.to, label, conn, Math.max(humanDelayMs(), pacing), sleep, async (target) => {
+      const { jid, result } = await guard.run(a.to, { kind: 'media', text: label }, conn, Math.max(humanDelayMs(), pacing), sleep, async (target) => {
         const sock = requireOpen()
         try {
           return await sock.sendMessage(target, { image: image.bytes, mimetype: image.mimetype, ...(a.caption?.trim() ? { caption: a.caption } : {}) })
