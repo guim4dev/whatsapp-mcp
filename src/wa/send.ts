@@ -150,7 +150,7 @@ export class SendGuard {
   }
 
   /** Policy of one write: ALLOW_SEND, its text or caption limit, then the target. Pure check: consumes nothing. */
-  private checkWrite(target: string, write: WriteOpts): string {
+  checkWrite(target: string, write: WriteOpts): string {
     this.requireEnabled()
     if (write.kind === 'media') this.checkText(write.text, MAX_CAPTION, 'caption')
     else this.checkText(write.text, MAX_TEXT, 'text')
