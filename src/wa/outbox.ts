@@ -19,15 +19,32 @@ export function readOutboxImage(dir: string, file: string): OutboxImage {
   }
   const base = fs.realpathSync(dir)
   const full = path.join(base, file)
-  let st: fs.Stats
+  // O_NOFOLLOW + fstat no descritor: fecha a corrida entre o lstat e o read (r4170 ALTA 1). Um symlink
+  // plantado depois da checagem não é seguido; o tamanho/tipo vêm do arquivo aberto, não do caminho.
+  let fd: number
   try {
-    st = fs.lstatSync(full)
-  } catch {
+    fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ELOOP') throw new OutboxError('file is not a regular file (symlink)')
     throw new OutboxError('file not found in the outbox folder')
   }
-  if (!st.isFile()) throw new OutboxError('file is not a regular file')
-  if (st.size === 0 || st.size > MAX_IMAGE_BYTES) throw new OutboxError(`image must have 1 to ${MAX_IMAGE_BYTES} bytes`)
-  const bytes = fs.readFileSync(full)
+  let bytes: Buffer
+  try {
+    const st = fs.fstatSync(fd)
+    if (!st.isFile()) throw new OutboxError('file is not a regular file')
+    if (st.size === 0 || st.size > MAX_IMAGE_BYTES) throw new OutboxError(`image must have 1 to ${MAX_IMAGE_BYTES} bytes`)
+    bytes = Buffer.alloc(st.size)
+    let off = 0
+    while (off < st.size) {
+      const n = fs.readSync(fd, bytes, off, st.size - off, off)
+      if (n <= 0) break
+      off += n
+    }
+    if (off !== st.size) throw new OutboxError('could not read the whole image')
+  } finally {
+    fs.closeSync(fd)
+  }
   if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { bytes, mimetype: 'image/png' }
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { bytes, mimetype: 'image/jpeg' }
   throw new OutboxError('only PNG and JPEG images are accepted')
