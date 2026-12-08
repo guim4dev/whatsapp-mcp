@@ -215,9 +215,18 @@ async function setup(opts: SetupOpts = {}) {
 async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
   try {
     const r = (await client.callTool({ name, arguments: args })) as { content: { text: string }[]; isError?: boolean }
-    return { isError: !!r.isError, data: JSON.parse(r.content[0]!.text) as Record<string, any> }
+    return { isError: !!r.isError, data: dataOf(r.content[0]!.text) }
   } catch (err) {
     return { isError: true, data: { error: (err as Error).message } as Record<string, any> }
+  }
+}
+
+/** The JSON answer of a tool. The SDK answers an input it refuses in plain text, which stays the error text. */
+function dataOf(text: string): Record<string, any> {
+  try {
+    return JSON.parse(text) as Record<string, any>
+  } catch {
+    return { error: text }
   }
 }
 
@@ -621,6 +630,136 @@ describe('send_presence', () => {
     const t = await setup()
     stub(t.sock, 'sendPresenceUpdate', undefined)
     expect((await call(t.client, 'send_presence', { chat: ALICE, state: 'paused' })).data.error).toMatch(/not supported by this socket/)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+})
+
+describe('create_group', () => {
+  it('creates a group for members on the allowlist, and returns the jid that the socket gave', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    const created: { subject: string; participants: string[] }[] = []
+    stub(t.sock, 'groupCreate', async (subject: string, participants: string[]) => {
+      created.push({ subject, participants })
+      return { id: '120363000000000077@g.us' }
+    })
+    const r = await call(t.client, 'create_group', { subject: 'Família', participants: [ALICE, BOB] })
+    expect(r).toMatchObject({ isError: false, data: { done: true, group: '120363000000000077@g.us', participants: 2 } })
+    expect(created).toEqual([{ subject: 'Família', participants: [ALICE_PN, BOB_PN] }])
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('counts a member that is repeated once', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    const created: string[][] = []
+    stub(t.sock, 'groupCreate', async (_subject: string, participants: string[]) => {
+      created.push(participants)
+      return { id: '120363000000000077@g.us' }
+    })
+    await call(t.client, 'create_group', { subject: 'Dupla', participants: [ALICE, ALICE] })
+    expect(created).toEqual([[ALICE_PN]])
+  })
+
+  it('refuses unless ALLOW_GROUP_ADMIN is on, and creates nothing', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'create_group', { subject: 'Família', participants: [ALICE] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/ALLOW_GROUP_ADMIN=false/)
+    expect(callsOf(t.sock, 'groupCreate')).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a member that is not on the allowlist, and creates nothing', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    const r = await call(t.client, 'create_group', { subject: 'Família', participants: [ALICE, STRANGER] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/SEND_ALLOWLIST/)
+    expect(callsOf(t.sock, 'groupCreate')).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a member that is a group jid or a LID, not a phone number', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    expect((await call(t.client, 'create_group', { subject: 'Família', participants: [GROUP] })).data.error).toMatch(/phone number with country code/)
+    expect((await call(t.client, 'create_group', { subject: 'Família', participants: ['900000000000002@lid'] })).data.error).toMatch(/phone number with country code/)
+    expect(callsOf(t.sock, 'groupCreate')).toHaveLength(0)
+  })
+
+  it('refuses while ALLOW_SEND is off, before anything reaches the socket', async () => {
+    const t = await setup({ allowSend: false, allowGroupAdmin: true })
+    const r = await call(t.client, 'create_group', { subject: 'Família', participants: [ALICE] })
+    expect(r.data.error).toMatch(/ALLOW_SEND=false/)
+    expect(callsOf(t.sock, 'groupCreate')).toHaveLength(0)
+  })
+
+  it('refuses a blank subject, a subject over 100 characters, and more than 20 members', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    expect((await call(t.client, 'create_group', { subject: '   ', participants: [ALICE] })).data.error).toMatch(/subject is empty/)
+    expect((await call(t.client, 'create_group', { subject: 'x'.repeat(101), participants: [ALICE] })).data.error).toMatch(/Too big.* at subject/)
+    expect((await call(t.client, 'create_group', { subject: 'Família', participants: Array.from({ length: 21 }, () => ALICE) })).data.error).toMatch(/Too big.* at participants/)
+    expect(callsOf(t.sock, 'groupCreate')).toHaveLength(0)
+  })
+
+  it('refuses when this socket build has no groupCreate, and spends no quota', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    stub(t.sock, 'groupCreate', undefined)
+    expect((await call(t.client, 'create_group', { subject: 'Família', participants: [ALICE] })).data.error).toMatch(/not supported by this socket/)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+})
+
+describe('update_group_participants', () => {
+  it('adds, removes, promotes and demotes members of a listed group, and spends one quota slot each', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    for (const action of ['add', 'remove', 'promote', 'demote']) {
+      const r = await call(t.client, 'update_group_participants', { group: GROUP, action, participants: [ALICE, BOB] })
+      expect(r).toMatchObject({ isError: false, data: { done: true, group: GROUP, action } })
+    }
+    expect(callsOf(t.sock, 'groupParticipantsUpdate').map((c) => c.args)).toEqual([
+      [GROUP, [ALICE_PN, BOB_PN], 'add'],
+      [GROUP, [ALICE_PN, BOB_PN], 'remove'],
+      [GROUP, [ALICE_PN, BOB_PN], 'promote'],
+      [GROUP, [ALICE_PN, BOB_PN], 'demote'],
+    ])
+    expect(t.store.sendsSince(0)).toBe(4)
+  })
+
+  it('returns the status of each member, and not the raw node of the answer', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    stub(t.sock, 'groupParticipantsUpdate', async () => [{ status: '403', jid: ALICE_PN, content: { tag: 'participant' } }])
+    const r = await call(t.client, 'update_group_participants', { group: GROUP, action: 'add', participants: [ALICE] })
+    expect(r.data.results).toEqual([{ jid: ALICE_PN, status: '403' }])
+  })
+
+  it('refuses a group that is not listed, a chat that is not a group jid, and a member off the allowlist', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    expect((await call(t.client, 'update_group_participants', { group: '120363000000000099@g.us', action: 'add', participants: [ALICE] })).data.error).toMatch(/SEND_ALLOWLIST/)
+    expect((await call(t.client, 'update_group_participants', { group: ALICE, action: 'add', participants: [BOB] })).data.error).toMatch(/exact group jid/)
+    expect((await call(t.client, 'update_group_participants', { group: GROUP, action: 'remove', participants: [STRANGER] })).data.error).toMatch(/SEND_ALLOWLIST/)
+    expect((await call(t.client, 'update_group_participants', { group: GROUP, action: 'promote', participants: [GROUP] })).data.error).toMatch(/phone number with country code/)
+    expect(callsOf(t.sock, 'groupParticipantsUpdate')).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses unless ALLOW_GROUP_ADMIN is on, and while ALLOW_SEND is off', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'update_group_participants', { group: GROUP, action: 'add', participants: [ALICE] })).data.error).toMatch(/ALLOW_GROUP_ADMIN=false/)
+    const locked = await setup({ allowSend: false, allowGroupAdmin: true })
+    expect((await call(locked.client, 'update_group_participants', { group: GROUP, action: 'add', participants: [ALICE] })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(callsOf(t.sock, 'groupParticipantsUpdate')).toHaveLength(0)
+    expect(callsOf(locked.sock, 'groupParticipantsUpdate')).toHaveLength(0)
+  })
+
+  it('refuses more than 20 members, and an action that is not in the list', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    expect((await call(t.client, 'update_group_participants', { group: GROUP, action: 'add', participants: Array.from({ length: 21 }, () => ALICE) })).data.error).toMatch(/Too big.* at participants/)
+    expect((await call(t.client, 'update_group_participants', { group: GROUP, action: 'kick', participants: [ALICE] })).data.error).toMatch(/Invalid option.* at action/)
+    expect(callsOf(t.sock, 'groupParticipantsUpdate')).toHaveLength(0)
+  })
+
+  it('refuses when this socket build has no groupParticipantsUpdate, and spends no quota', async () => {
+    const t = await setup({ allowGroupAdmin: true })
+    stub(t.sock, 'groupParticipantsUpdate', undefined)
+    expect((await call(t.client, 'update_group_participants', { group: GROUP, action: 'add', participants: [ALICE] })).data.error).toMatch(/not supported by this socket/)
     expect(t.store.sendsSince(0)).toBe(0)
   })
 })
