@@ -37,7 +37,7 @@ NGINX_TEMPLATE = RAIZ / "deploy" / "nginx-app.conf.ejs"
 CANARIO = "CANARIODEPLOY4242"
 ARQUIVOS_BUILD = ["Dockerfile", "captain-definition", ".dockerignore", "package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json"]
 DIRS_BUILD = ["src"]
-FERRAMENTAS = 8
+FERRAMENTAS = 27
 
 
 class Erro(Exception):
