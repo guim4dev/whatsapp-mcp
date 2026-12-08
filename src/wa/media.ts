@@ -1,3 +1,5 @@
+import type { WAContent } from './connection.js'
+
 export type MediaFamily = 'image' | 'video' | 'audio' | 'document'
 
 export type Sniffed = { mimetype: string; family: MediaFamily }
@@ -33,4 +35,40 @@ export function sniffMedia(b: Buffer): Sniffed | null {
   if (b0 === 0xff && (b1 & 0xe0) === 0xe0 && (b1 & 0x06) === 0x02) return MPEG_AUDIO
   if (text.startsWith('%PDF-')) return { mimetype: 'application/pdf', family: 'document' }
   return null
+}
+
+const DOCUMENT_TYPES = new Map<string, string>([
+  ['.pdf', 'application/pdf'],
+  ['.doc', 'application/msword'],
+  ['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['.xls', 'application/vnd.ms-excel'],
+  ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ['.ppt', 'application/vnd.ms-powerpoint'],
+  ['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  ['.txt', 'text/plain'],
+  ['.csv', 'text/csv'],
+  ['.json', 'application/json'],
+  ['.zip', 'application/zip'],
+])
+
+/** Mimetype of a document from its file extension, or null when the extension is not in the list. */
+export function mimeFromName(name: string | undefined): string | null {
+  if (!name) return null
+  const dot = name.lastIndexOf('.')
+  if (dot < 0) return null
+  return DOCUMENT_TYPES.get(name.slice(dot).toLowerCase()) ?? null
+}
+
+/** Bytes of a strict base64 string (padding allowed), or null. Node's decoder skips bad characters, so the alphabet is checked first. */
+export function decodeBase64(text: string): Buffer | null {
+  if (text.length === 0 || text.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) return null
+  return Buffer.from(text, 'base64')
+}
+
+/**
+ * Casts a write payload to WAContent. WAContent (connection.ts) does not model reactions, edits, deletes or
+ * mentions on media, which the Baileys socket accepts. writeGuarded still runs assertSafeContent on every payload.
+ */
+export function asWAContent(content: Record<string, unknown>): WAContent {
+  return content as WAContent
 }

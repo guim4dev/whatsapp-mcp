@@ -3,13 +3,12 @@ import { z } from 'zod'
 import type { ChatKind } from '../db.js'
 import { maskJid } from '../log.js'
 import { isoInZone, parseWhen } from '../time.js'
-import type { SocketLike } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
 import { readOutboxImage } from '../wa/outbox.js'
 import { MAX_CAPTION, isGroupJid } from '../wa/send.js'
 import { registerAccountTools } from './tools-account.js'
 import { registerActionTools } from './tools-actions.js'
-import { registerMediaTools } from './tools-media.js'
+import { MAX_MENTIONS, checkMentions, registerMediaTools } from './tools-media.js'
 import {
   ToolError,
   UNTRUSTED,
@@ -38,6 +37,7 @@ export const TOOL_NAMES = [
   'get_group',
   'send_message',
   'send_image',
+  'send_media',
 ] as const
 
 export function createMcpServer(ctx: ToolContext): McpServer {
@@ -286,32 +286,4 @@ export function createMcpServer(ctx: ToolContext): McpServer {
   registerActionTools(server, ctx)
   registerAccountTools(server, ctx)
   return server
-}
-
-const MAX_MENTIONS = 5
-const MENTION_JID = /^(\d{5,20})@(s\.whatsapp\.net|lid)$/
-
-/**
- * Validates mentions for one send. Returns the mention list, or undefined when there is none.
- * Mentions are allowed only in a group, only for current members of that group (read from WhatsApp now),
- * and only when the text visibly contains @<digits> for each one.
- */
-async function checkMentions(sock: SocketLike, target: string, text: string, mentions: string[] | undefined): Promise<string[] | undefined> {
-  if (!mentions || mentions.length === 0) return undefined
-  if (!isGroupJid(target)) throw new ToolError('mentions are allowed only in a group')
-  const list = [...new Set(mentions.map((m) => m.trim()))]
-  for (const m of list) {
-    const match = MENTION_JID.exec(m)
-    if (!match) throw new ToolError(`mention "${m}" must be a member jid: <digits>@s.whatsapp.net or <digits>@lid`)
-    if (!text.includes(`@${match[1]}`)) throw new ToolError(`the text must contain @${match[1]} for the mention ${m}`)
-  }
-  let members: Set<string>
-  try {
-    const meta = await sock.groupMetadata(target)
-    members = new Set(meta.participants.flatMap((p) => [p.id, p.lid, p.phoneNumber].filter((j): j is string => !!j)))
-  } catch {
-    throw new ToolError('could not read the group members; message not sent')
-  }
-  for (const m of list) if (!members.has(m)) throw new ToolError(`mention ${m} is not a member of the group`)
-  return list
 }
