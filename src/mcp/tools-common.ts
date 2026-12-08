@@ -76,6 +76,26 @@ export function wrap<A>(fn: (args: A) => Promise<unknown> | unknown) {
   }
 }
 
+/** One block of a tool answer that is not JSON text: an image or audio (base64), or an embedded resource with its blob. */
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+  | { type: 'audio'; data: string; mimeType: string }
+  | { type: 'resource'; resource: { uri: string; mimeType: string; blob: string } }
+
+/** Like wrap, for a tool whose answer is a list of content blocks. The same refusals pass; every other error is "internal error". */
+export function wrapContent<A>(fn: (args: A) => Promise<ContentBlock[]> | ContentBlock[]) {
+  return async (args: A) => {
+    try {
+      return { content: await fn(args) }
+    } catch (err) {
+      if (err instanceof ToolError || err instanceof SendBlocked || err instanceof OutboxError) return fail(err.message)
+      if (err instanceof Error && /invalid date|empty search query/.test(err.message)) return fail(err.message)
+      return fail('internal error')
+    }
+  }
+}
+
 /**
  * Data tools read the local database, which only ever holds data of the pinned (verified) account.
  * They refuse while there is no link, after a logout, and after a foreign account was refused.

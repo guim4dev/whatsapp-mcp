@@ -3,14 +3,16 @@ import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Store } from '../src/db.js'
 import { createMcpServer } from '../src/mcp/tools.js'
-import type { ToolContext } from '../src/mcp/tools-common.js'
+import { UNTRUSTED, readLimiter, type ToolContext } from '../src/mcp/tools-common.js'
 import { AntiBanGuard } from '../src/wa/antiban.js'
 import { WhatsAppConnection } from '../src/wa/connection.js'
-import { sniffMedia } from '../src/wa/media.js'
+import { Ingestor } from '../src/wa/ingest.js'
+import { MediaExpiredError, sniffMedia } from '../src/wa/media.js'
 import { OutboxError, readOutboxFile, readOutboxImage } from '../src/wa/outbox.js'
 import { SendGuard } from '../src/wa/send.js'
-import { ALICE_PN, BOB_PN, FakeSocket, GROUP, captureLogger, fakeAuth, memStore, seedConfirmedSession, tmpDir } from './fakes.js'
+import { ALICE_PN, BOB_PN, FakeSocket, GROUP, STRANGER_PN, captureLogger, fakeAuth, memStore, msg, seedConfirmedSession, tmpDir } from './fakes.js'
 
 // Synthetic file heads: only the first bytes matter for the type check.
 const head = (text: string, rest = 24) => Buffer.concat([Buffer.from(text, 'latin1'), Buffer.alloc(rest)])
@@ -401,5 +403,174 @@ describe('send_media refuses what the bytes do not show, and what it cannot read
     fs.writeFileSync(path.join(t.outboxDir, 'tela.png'), PNG)
     expect((await call(t.client, 'send_media', { to: ALICE, kind: 'image', file: 'tela.png' })).isError).toBe(false)
     expect(errorOf(await call(t.client, 'send_message', { to: ALICE, text: 'oi' }))).toMatch(/at most 1 per day/)
+  })
+})
+
+// ---------- get_media ----------
+
+const MEDIA_KEY = Buffer.alloc(32, 9)
+const DIRECT = '/v/t62.7118-24/SYNTH-PATH.enc'
+const image = { mimetype: 'image/png', fileLength: PNG.length, directPath: DIRECT, mediaKey: MEDIA_KEY }
+
+/** Stores one received media message the way the ingest does, with its raw download fields. */
+function seed(store: Store, id: string, type: string, body: Record<string, unknown>, opts: { chat?: string } = {}) {
+  new Ingestor(store).onMessages([{ key: { remoteJid: opts.chat ?? ALICE_PN, id, fromMe: false }, message: { [type]: body }, messageTimestamp: Math.floor(T0 / 1000), pushName: 'Alice' }])
+}
+
+const getMedia = (t: { client: Client }, message_id: string, extra: Record<string, unknown> = {}) => call(t.client, 'get_media', { chat: ALICE, message_id, ...extra })
+const textOf = (r: { content: { type: string; text?: string }[] }) => JSON.parse(r.content[0]!.text ?? '{}') as Record<string, any>
+
+describe('get_media returns received media, read only', () => {
+  it('returns an image as an image block after its metadata, and downloads with the stored key and location', async () => {
+    const seen: any[] = []
+    const t = await setup({
+      downloadMedia: async (m) => {
+        seen.push(m)
+        return PNG
+      },
+    })
+    seed(t.store, 'IMG1', 'imageMessage', { ...image, caption: 'a legenda' })
+    const r = await getMedia(t, 'IMG1')
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(textOf(r)).toMatchObject({ notice: UNTRUSTED, chat: ALICE_PN, id: 'IMG1', type: 'image', mimetype: 'image/png', size: PNG.length, file_name: null, caption: 'a legenda' })
+    expect(r.content[1]).toEqual({ type: 'image', data: PNG.toString('base64'), mimeType: 'image/png' })
+    expect(seen[0].key).toEqual({ remoteJid: ALICE_PN, id: 'IMG1', fromMe: false })
+    expect(seen[0].message.imageMessage.directPath).toBe(DIRECT)
+    expect((seen[0].message.imageMessage.mediaKey as Buffer).equals(MEDIA_KEY)).toBe(true)
+    expect(JSON.stringify(r.content)).not.toMatch(/mediaKey|directPath|SYNTH/)
+  })
+
+  it('returns audio as an audio block with the mimetype stored with the message', async () => {
+    const t = await setup({ downloadMedia: async () => OGG_OPUS })
+    seed(t.store, 'AUD1', 'audioMessage', { mimetype: 'audio/ogg; codecs=opus', fileLength: OGG_OPUS.length, ptt: true, seconds: 3, directPath: DIRECT, mediaKey: MEDIA_KEY })
+    const r = await getMedia(t, 'AUD1')
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(r.content[1]).toEqual({ type: 'audio', data: OGG_OPUS.toString('base64'), mimeType: 'audio/ogg; codecs=opus' })
+  })
+
+  it('returns video and documents as an embedded resource with a blob and a whatsapp-media uri', async () => {
+    const t = await setup({ downloadMedia: async (m) => (m.key.id === 'VID1' ? MP4 : PDF) })
+    seed(t.store, 'VID1', 'videoMessage', { mimetype: 'video/mp4', fileLength: MP4.length, caption: 'veja', directPath: DIRECT, mediaKey: MEDIA_KEY })
+    seed(t.store, 'DOC1', 'documentMessage', { mimetype: 'application/pdf', fileName: 'contrato.pdf', fileLength: PDF.length, directPath: DIRECT, mediaKey: MEDIA_KEY })
+    const video = await getMedia(t, 'VID1')
+    expect(video.content[1]).toEqual({ type: 'resource', resource: { uri: `whatsapp-media://${ALICE_PN}/VID1`, mimeType: 'video/mp4', blob: MP4.toString('base64') } })
+    const doc = await getMedia(t, 'DOC1')
+    expect(textOf(doc)).toMatchObject({ type: 'document', file_name: 'contrato.pdf' })
+    expect(doc.content[1]).toEqual({ type: 'resource', resource: { uri: `whatsapp-media://${ALICE_PN}/DOC1`, mimeType: 'application/pdf', blob: PDF.toString('base64') } })
+  })
+
+  it('refuses a message that is not media, a deleted one, one received before media download support, and an unknown id', async () => {
+    const t = await setup({
+      downloadMedia: async () => {
+        throw new Error('must not download')
+      },
+    })
+    new Ingestor(t.store).onMessages([msg(ALICE_PN, 'TXT1', 'oi', Math.floor(T0 / 1000))])
+    expect(errorOf(await getMedia(t, 'TXT1'))).toMatch(/not media/)
+    seed(t.store, 'IMG2', 'imageMessage', image)
+    t.store.markDeleted(ALICE_PN, 'IMG2')
+    expect(errorOf(await getMedia(t, 'IMG2'))).toMatch(/deleted/)
+    t.store.upsertMessage({ chatJid: ALICE_PN, id: 'OLD1', fromMe: false, sender: ALICE_PN, ts: Math.floor(T0 / 1000), type: 'image', text: null, media: { mimetype: 'image/png', size: 32 } })
+    expect(errorOf(await getMedia(t, 'OLD1'))).toMatch(/before media download support/)
+    expect(errorOf(await getMedia(t, 'NAO-EXISTE'))).toMatch(/not found/)
+  })
+
+  it('refuses an unsafe download location, and a message with no location, before any download; a url alone is fine', async () => {
+    const asked: unknown[] = []
+    const t = await setup({
+      downloadMedia: async (m) => {
+        asked.push(m)
+        return PNG
+      },
+    })
+    const unsafe: Record<string, unknown>[] = [
+      { directPath: '@evil.example/x' },
+      { directPath: '//evil.example/x' },
+      { directPath: 'relativo/x' },
+      { url: 'http://10.0.0.5/x', directPath: DIRECT },
+      { url: 'https://evil.example/x' },
+      { url: 'https://mmg.whatsapp.net.evil.example/x' },
+    ]
+    for (const [i, fields] of unsafe.entries()) {
+      seed(t.store, `BAD${i}`, 'imageMessage', { mimetype: 'image/png', fileLength: 32, mediaKey: MEDIA_KEY, ...fields })
+      expect(errorOf(await getMedia(t, `BAD${i}`)), JSON.stringify(fields)).toMatch(/unsafe media location/)
+    }
+    seed(t.store, 'NOLOC', 'imageMessage', { mimetype: 'image/png', fileLength: 32, mediaKey: MEDIA_KEY })
+    expect(errorOf(await getMedia(t, 'NOLOC'))).toMatch(/no download location/)
+    expect(asked).toEqual([])
+    seed(t.store, 'URLONLY', 'imageMessage', { mimetype: 'image/png', fileLength: PNG.length, mediaKey: MEDIA_KEY, url: 'https://mmg.whatsapp.net/o1/v/t24/ok.enc' })
+    expect((await getMedia(t, 'URLONLY')).isError).toBe(false)
+    expect(asked).toHaveLength(1)
+  })
+
+  it('refuses media above MEDIA_INLINE_MAX_BYTES, and a max_bytes above MEDIA_MAX_BYTES, and names the sizes', async () => {
+    const asked: unknown[] = []
+    const t = await setup({
+      downloadMedia: async (m) => {
+        asked.push(m)
+        return PNG
+      },
+    })
+    seed(t.store, 'BIG1', 'videoMessage', { mimetype: 'video/mp4', fileLength: 6_291_456, directPath: DIRECT, mediaKey: MEDIA_KEY })
+    expect(errorOf(await getMedia(t, 'BIG1'))).toMatch(/6291456 bytes.*5242880 bytes/)
+    seed(t.store, 'IMG3', 'imageMessage', image)
+    expect(errorOf(await getMedia(t, 'IMG3', { max_bytes: 10 }))).toMatch(/32 bytes.*10 bytes/)
+    expect(errorOf(await getMedia(t, 'IMG3', { max_bytes: 999_999_999 }))).toMatch(/MEDIA_MAX_BYTES/)
+    expect(asked).toEqual([])
+  })
+
+  it('refuses downloaded bytes above the limit when the size was not stored', async () => {
+    const t = await setup({ downloadMedia: async () => Buffer.alloc(5_242_881, 1) })
+    seed(t.store, 'NOSIZE', 'imageMessage', { mimetype: 'image/png', directPath: DIRECT, mediaKey: MEDIA_KEY })
+    expect(errorOf(await getMedia(t, 'NOSIZE'))).toMatch(/5242881 bytes/)
+  })
+
+  it('a download error never reaches the caller: only the generic message comes back', async () => {
+    const t = await setup({
+      downloadMedia: async () => {
+        throw new Error('GET https://mmg.whatsapp.net/o1/SECRET-URL-TOKEN failed')
+      },
+    })
+    seed(t.store, 'ERR1', 'imageMessage', image)
+    const r = await getMedia(t, 'ERR1')
+    expect(r.isError).toBe(true)
+    expect(errorOf(r)).toBe('could not download the media; try again later')
+    expect(JSON.stringify(r.content)).not.toContain('SECRET-URL-TOKEN')
+  })
+
+  it('reads a chat that is not on the send allowlist, and needs the link to be open', async () => {
+    const t = await setup({ downloadMedia: async () => PNG })
+    seed(t.store, 'STR1', 'imageMessage', image, { chat: STRANGER_PN })
+    expect((await call(t.client, 'get_media', { chat: STRANGER_PN, message_id: 'STR1' })).isError).toBe(false)
+    seed(t.store, 'IMG4', 'imageMessage', image)
+    t.conn.state = 'connecting'
+    expect(errorOf(await getMedia(t, 'IMG4'))).toMatch(/connecting/)
+  })
+
+  it('re-sends expired media only with sending on, through the read limiter, and only to a safe new location', async () => {
+    const take = vi.spyOn(readLimiter, 'take')
+    const port = async (m: any, _sock: unknown, reupload?: (m: any) => Promise<any>) => {
+      if (!reupload) throw new MediaExpiredError('expired')
+      await reupload(m)
+      return PNG
+    }
+    const t = await setup({ downloadMedia: port })
+    const sock = t.sock as unknown as { updateMediaMessage: (m: unknown) => Promise<unknown> }
+    sock.updateMediaMessage = async () => ({ message: { imageMessage: { directPath: '/v/fresh.enc', mediaKey: MEDIA_KEY } } })
+    seed(t.store, 'EXP1', 'imageMessage', image)
+    expect((await getMedia(t, 'EXP1')).isError).toBe(false)
+    expect(take).toHaveBeenCalledWith('reupload')
+
+    sock.updateMediaMessage = async () => ({ message: { imageMessage: { directPath: '@evil.example/x' } } })
+    expect(errorOf(await getMedia(t, 'EXP1'))).toMatch(/safe location/)
+
+    const locked = await setup({ allowSend: false, downloadMedia: port })
+    const lockedSock = locked.sock as unknown as { updateMediaMessage: (m: unknown) => Promise<unknown> }
+    const spy = vi.fn(async () => undefined)
+    lockedSock.updateMediaMessage = spy
+    seed(locked.store, 'EXP2', 'imageMessage', image)
+    expect(errorOf(await getMedia(locked, 'EXP2'))).toMatch(/ALLOW_SEND/)
+    expect(spy).not.toHaveBeenCalled()
+    take.mockRestore()
   })
 })

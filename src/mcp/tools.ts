@@ -37,6 +37,7 @@ export const TOOL_NAMES = [
   'get_group',
   'send_message',
   'send_image',
+  'get_media',
   'send_media',
 ] as const
 

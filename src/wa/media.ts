@@ -1,3 +1,4 @@
+import type { MessageRow } from '../db.js'
 import type { WAContent } from './connection.js'
 
 export type MediaFamily = 'image' | 'video' | 'audio' | 'document'
@@ -71,4 +72,40 @@ export function decodeBase64(text: string): Buffer | null {
  */
 export function asWAContent(content: Record<string, unknown>): WAContent {
   return content as WAContent
+}
+
+/** Raised by a download port when WhatsApp no longer serves the media behind its stored location. */
+export class MediaExpiredError extends Error {}
+
+export type WAMessageKey = { remoteJid: string; id: string; fromMe: boolean; participant?: string }
+
+/** Baileys key of a stored message. Chat, id and sender come from the database, never from the caller. */
+export function messageKeyOf(row: Pick<MessageRow, 'chat_jid' | 'id' | 'from_me' | 'sender'>): WAMessageKey {
+  const key: WAMessageKey = { remoteJid: row.chat_jid, id: row.id, fromMe: !!row.from_me }
+  if (row.chat_jid.endsWith('@g.us') && !row.from_me && row.sender) key.participant = row.sender
+  return key
+}
+
+/** A download path for WhatsApp's media host: one leading slash, and no "//" or "@" anywhere. */
+export function isSafeDirectPath(p: string): boolean {
+  return p.length <= 2048 && p.startsWith('/') && !p.includes('//') && !p.includes('@')
+}
+
+/** A download URL on WhatsApp's media hosts only: https, a host under .whatsapp.net, no credentials, no port. */
+export function isSafeMediaUrl(u: string): boolean {
+  let url: URL
+  try {
+    url = new URL(u)
+  } catch {
+    return false
+  }
+  return url.protocol === 'https:' && url.hostname.endsWith('.whatsapp.net') && url.username === '' && url.password === '' && url.port === ''
+}
+
+/** At least one location is stored, and every stored location is safe. */
+export function mediaLocationOk(f: { url?: unknown; directPath?: unknown }): boolean {
+  if (f.url === undefined && f.directPath === undefined) return false
+  if (f.url !== undefined && (typeof f.url !== 'string' || !isSafeMediaUrl(f.url))) return false
+  if (f.directPath !== undefined && (typeof f.directPath !== 'string' || !isSafeDirectPath(f.directPath))) return false
+  return true
 }
