@@ -157,7 +157,7 @@ export function baileysLogger(log: Logger): any {
   return make()
 }
 
-/** Masks an id for UI display only (never for logs): "5521999991234@s.whatsapp.net" -> "…1234". */
+/** Masks an id for UI display only (never for logs): "5500000001234@s.whatsapp.net" -> "…1234". */
 export function maskJid(value: string | null | undefined): string {
   if (!value) return ''
   const user = (value.split('@')[0] ?? '').split(':')[0] ?? ''
