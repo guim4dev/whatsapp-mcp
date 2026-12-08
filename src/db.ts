@@ -397,7 +397,7 @@ export class Store {
          type = CASE WHEN messages.deleted = 1 THEN messages.type ELSE excluded.type END,
          text = CASE WHEN messages.deleted = 1 OR messages.edited_ts IS NOT NULL THEN messages.text
                      ELSE COALESCE(excluded.text, messages.text) END,
-         media_json = COALESCE(excluded.media_json, messages.media_json),
+         media_json = CASE WHEN messages.deleted = 1 THEN messages.media_json ELSE COALESCE(excluded.media_json, messages.media_json) END,
          media_raw = CASE WHEN messages.deleted = 1 THEN messages.media_raw ELSE COALESCE(excluded.media_raw, messages.media_raw) END,
          quoted_id = CASE WHEN messages.deleted = 1 THEN messages.quoted_id ELSE COALESCE(excluded.quoted_id, messages.quoted_id) END`,
       {
@@ -519,9 +519,13 @@ export class Store {
     return null
   }
 
+  /** Retention: deletes messages and reactions older than `ts` in one transaction. Returns the number of messages removed. */
   pruneOlderThan(ts: number): number {
-    const r = this.run('DELETE FROM messages WHERE ts < $ts', { $ts: ts })
-    return Number(r.changes)
+    return this.transaction(() => {
+      const r = this.run('DELETE FROM messages WHERE ts < $ts', { $ts: ts })
+      this.run('DELETE FROM reactions WHERE ts < $ts', { $ts: ts })
+      return Number(r.changes)
+    })
   }
 
   // ---------- reactions ----------
