@@ -28,6 +28,7 @@ export class FakeSocket implements SocketLike {
   loggedOut = false
   logoutImpl: () => Promise<void> = async () => {}
   sent: { jid: string; text: string }[] = []
+  sentImages: { jid: string; bytes: number; mimetype: string; caption?: string }[] = []
   pairingCalls: string[] = []
   /** The auth creds this socket was created with (set by the test factory), mutated like Baileys does. */
   creds: Record<string, any> | null = null
@@ -61,7 +62,11 @@ export class FakeSocket implements SocketLike {
       this.emit('creds.update', this.creds)
     }
   }
-  async sendMessage(jid: string, content: { text: string }) {
+  async sendMessage(jid: string, content: { text: string } | { image: Buffer; mimetype: string; caption?: string }) {
+    if ('image' in content) {
+      this.sentImages.push({ jid, bytes: content.image.length, mimetype: content.mimetype, caption: content.caption })
+      return this.sendImpl(jid, content.caption ?? '')
+    }
     this.sent.push({ jid, text: content.text })
     return this.sendImpl(jid, content.text)
   }
