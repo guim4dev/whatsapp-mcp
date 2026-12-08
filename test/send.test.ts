@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Store } from '../src/db.js'
-import { SendBlocked, SendGuard, canonicalPn } from '../src/wa/send.js'
+import { SendBlocked, SendGuard, canonicalGroup, canonicalPn } from '../src/wa/send.js'
 import { ALICE_LID, ALICE_PN, BOB_PN, GROUP, OWNER_PN, memStore, tmpDir } from './fakes.js'
 
 const noSleep = async () => {}
@@ -47,7 +47,21 @@ describe('send guard: policy', () => {
     }
     const { g } = guard()
     expect(reason(() => g.check(ALICE_LID, 'oi'))).toBe('invalid')
-    expect(reason(() => g.check(GROUP, 'oi'))).toBe('invalid')
+    expect(reason(() => g.check(GROUP, 'oi'))).toBe('not_allowlisted')
+  })
+
+  it('a group is a target only by its exact jid, and only when that jid is on the allowlist', () => {
+    expect(canonicalGroup(GROUP)).toBe(GROUP)
+    expect(canonicalGroup(' ' + GROUP + ' ')).toBe(GROUP)
+    expect(canonicalGroup('5500000000002-1600000000@g.us')).toBe('5500000000002-1600000000@g.us')
+    for (const bad of ['Grupo Teste', '120363000000000001', '120363000000000001@g.us.evil', 'abc@g.us', '120363000000000001:2@g.us', ALICE_PN, 'status@broadcast']) {
+      expect(canonicalGroup(bad)).toBeNull()
+    }
+    const on = guard({ allowlist: [GROUP] }).g
+    expect(on.check(GROUP, 'oi')).toBe(GROUP)
+    expect(reason(() => on.check(ALICE_PN, 'oi'))).toBe('not_allowlisted')
+    expect(reason(() => guard().g.check(GROUP, 'oi'))).toBe('not_allowlisted')
+    expect(reason(() => guard({ allowlist: [GROUP] }).g.check('Grupo Teste', 'oi'))).toBe('invalid')
   })
 
   it('allowlist is enforced; self only when "self" is listed; LID aliases never authorise', () => {

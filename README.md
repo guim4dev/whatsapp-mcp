@@ -23,7 +23,7 @@ Versões: `@whiskeysockets/baileys` 7.0.1, `@modelcontextprotocol/sdk` 1.32.2, N
 | `search_messages` | Busca de texto (sem acento, todas as palavras), com conversa e período opcionais. |
 | `find_contact` | Nome ou número para JID/LID. |
 | `list_groups` / `get_group` | Grupos e participantes. |
-| `send_message` | **Travada.** Um texto para um número. Ver "Envio". |
+| `send_message` | **Travada.** Um texto para um número ou um grupo da allowlist, com menção opcional. Ver "Envio". |
 
 Saída em JSON. Datas em ISO 8601 no fuso `America/Sao_Paulo` (ex.: `2026-12-03T17:00:00-03:00`).
 Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a v1.1.
@@ -80,8 +80,11 @@ Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a 
 `send_message` só funciona quando **todas** as condições valem:
 
 1. `ALLOW_SEND=true` (padrão `false`).
-2. O destino é **um número** (com DDI) que está em `SEND_ALLOWLIST`. Grupo, LID, nome e lista de transmissão são
-   recusados. O próprio número do Guima ("mensagem para você") vale se `SEND_ALLOWLIST` contém `self` (padrão: `self`).
+2. O destino é **um número** (com DDI) ou **o jid exato de um grupo** (`<dígitos>@g.us`) que está em `SEND_ALLOWLIST`.
+   LID, nome de grupo e lista de transmissão são recusados. O próprio número do Guima ("mensagem para você") vale se
+   `SEND_ALLOWLIST` contém `self` (padrão: `self`).
+   Num grupo, `mentions` marca até 5 membros: cada um é um jid de membro (`@s.whatsapp.net` ou `@lid`), lido na hora
+   do grupo, e o texto contém `@<dígitos>` de cada um. Menção fora de grupo ou de quem não é membro é recusada.
 3. Limites: `SEND_RATE_PER_MIN` (5), `SEND_RATE_PER_HOUR` (20), `SEND_RATE_PER_DAY` (50). A contagem fica no banco,
    então um restart não zera. Um envio por vez, com atraso aleatório de 1 a 4 s. Sem nova tentativa automática.
 
@@ -161,7 +164,7 @@ Isso desvincula só no servidor. O aparelho segue listado no celular até você 
 | `PORT` | `3000` | porta de escuta (a instalação local usa `3210`) |
 | `DATA_DIR` | `/data` | sessão e banco |
 | `ALLOW_SEND` | `false` | liga o envio |
-| `SEND_ALLOWLIST` | `self` | números separados por vírgula, e `self` |
+| `SEND_ALLOWLIST` | `self` | números e jids de grupo separados por vírgula, e `self` |
 | `SEND_RATE_PER_MIN` / `_HOUR` / `_DAY` | 5 / 20 / 50 | limites de envio |
 | `RETENTION_DAYS` | `0` | 0 = guardar tudo; N = apagar mensagens mais velhas que N dias |
 | `TZ_OUT` | `America/Sao_Paulo` | fuso das datas na saída |
