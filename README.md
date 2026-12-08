@@ -15,16 +15,7 @@ Versões: `@whiskeysockets/baileys` 7.0.1, `@modelcontextprotocol/sdk` 1.32.2, N
 
 ## Ferramentas
 
-| Ferramenta | O que faz |
-|---|---|
-| `whatsapp_status` | Estado (`awaiting_link`, `connecting`, `open`, `logged_out`), número vinculado mascarado, última mensagem, contagens do banco. |
-| `list_chats` | Conversas recentes com não lidas e prévia curta. Filtro por nome/número (`query`) e tipo. |
-| `get_messages` | Mensagens de uma conversa (JID, LID, número ou nome), com `limit`, `before` e `after`. |
-| `search_messages` | Busca de texto (sem acento, todas as palavras), com conversa e período opcionais. |
-| `find_contact` | Nome ou número para JID/LID. |
-| `list_groups` / `get_group` | Grupos e participantes. |
-| `send_message` | **Travada.** Um texto para um número ou um grupo da allowlist, com menção opcional. Ver "Envio". |
-| `send_image` | **Travada.** Uma imagem PNG ou JPEG (até 5 MB), com legenda opcional, para um número. Lê só um nome de arquivo da pasta `<DATA_DIR>/outbox` (sem caminho, sem symlink). Mesma trava, allowlist e limites do `send_message`. |
+O servidor expõe 27 ferramentas: leitura, mídia, mensagens, estado do chat, perfil e presença, grupos, enquetes, localização e contato. Leitura não exige envio. Toda escrita exige `ALLOW_SEND=true` e um destino na `SEND_ALLOWLIST`. Criar grupo ou mudar participantes exige também `ALLOW_GROUP_ADMIN=true`. O catálogo completo, com entradas, guardas e limites de cada ferramenta, está em [docs/tools.md](docs/tools.md).
 
 Saída em JSON. Datas em ISO 8601 no fuso `America/Sao_Paulo` (ex.: `2026-12-03T17:00:00-03:00`).
 Mídia na v1: só metadados (tipo, tamanho, legenda). Baixar mídia fica para a v1.1.
@@ -167,6 +158,9 @@ Isso desvincula só no servidor. O aparelho segue listado no celular até você 
 | `ALLOW_SEND` | `false` | liga o envio |
 | `SEND_ALLOWLIST` | `self` | números e jids de grupo separados por vírgula, e `self` |
 | `SEND_RATE_PER_MIN` / `_HOUR` / `_DAY` | 5 / 20 / 50 | limites de envio |
+| `ALLOW_GROUP_ADMIN` | `false` | liga `create_group` e `update_group_participants` (também exige `ALLOW_SEND`) |
+| `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | tamanho máximo de arquivo em `send_media` e teto de `get_media` |
+| `MEDIA_INLINE_MAX_BYTES` | `5242880` (5 MiB) | tamanho máximo de mídia em base64 (`data_base64` e resposta de `get_media`) |
 | `RETENTION_DAYS` | `0` | 0 = guardar tudo; N = apagar mensagens mais velhas que N dias |
 | `TZ_OUT` | `America/Sao_Paulo` | fuso das datas na saída |
 | `TRUST_PROXY` | `true` | atrás do nginx do app; `false` só para rodar local |
