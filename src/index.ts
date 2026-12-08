@@ -3,7 +3,7 @@ import { flushStray, setStraySink } from './quiet.js'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import pino from 'pino'
-import makeWASocket, { Browsers, BufferJSON, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import makeWASocket, { Browsers, BufferJSON, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
 import { Store } from './db.js'
 import { baileysLogger, createLogger } from './log.js'
@@ -48,6 +48,23 @@ const antiban = new AntiBanGuard({
   log,
 })
 
+// O WhatsApp fecha a conexão (428 connectionClosed) quando o app do WhatsApp Web está velho, e a versão
+// embutida no Baileys envelhece. Pega a versão publicada (fetchLatestBaileysVersion) com cache de 5 min;
+// sem rede, cai na versão embutida do Baileys passando `undefined`.
+let versaoWA: { v: [number, number, number] | null; em: number } = { v: null, em: 0 }
+async function versaoDoWhatsApp(): Promise<[number, number, number] | null> {
+  const agora = Date.now()
+  if (!versaoWA.v || agora - versaoWA.em > 5 * 60_000) {
+    try {
+      const { version } = await fetchLatestBaileysVersion()
+      if (version) versaoWA = { v: version, em: agora }
+    } catch {
+      /* sem rede: usa a versão embutida do Baileys */
+    }
+  }
+  return versaoWA.v
+}
+
 const conn = new WhatsAppConnection({
   authDir: config.authDir,
   store,
@@ -59,17 +76,22 @@ const conn = new WhatsAppConnection({
     return { state: auth.state, saveCreds: async () => {} }
   },
   serializeCreds: (creds) => JSON.stringify(creds, BufferJSON.replacer),
-  createSocket: (auth) =>
-    makeWASocket({
+  createSocket: async (auth) => {
+    const version = await versaoDoWhatsApp()
+    return makeWASocket({
+      ...(version ? { version } : {}),
       auth: { creds: auth.creds as any, keys: makeCacheableSignalKeyStore(auth.keys, waLog) },
       logger: waLog,
       browser: Browsers.macOS('Desktop'),
-      syncFullHistory: true,
+      // syncFullHistory: true fazia o WhatsApp terminar a conexão (428 "Connection Terminated") no pareamento
+      // por código (reproduzido em 08/12 com o socket fora do serviço); com false o QR e o código funcionam.
+      syncFullHistory: false,
       markOnlineOnConnect: false,
       shouldSyncHistoryMessage: () => true,
       generateHighQualityLinkPreview: false,
       getMessage: async () => undefined,
-    }) as any,
+    }) as any
+  },
 })
 
 const httpServer = createHttpServer({
