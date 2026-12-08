@@ -1,8 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import type { MessageRow } from '../db.js'
 import { asWAContent, messageKeyOf } from '../wa/media.js'
-import { ToolError, UNTRUSTED, wrap, writeGuarded, type ToolContext } from './tools-common.js'
+import { ToolError, UNTRUSTED, targetMessage, wrap, writeGuarded, type ToolContext } from './tools-common.js'
 
 /** An edit is refused once this many seconds have passed since the message was sent. */
 const EDIT_WINDOW_S = 15 * 60
@@ -10,17 +9,6 @@ const EDIT_WINDOW_S = 15 * 60
 const MAX_EMOJI_CHARS = 16
 
 const CHAT_HELP = 'phone number with country code, or an exact group jid (<digits>@g.us); names are not accepted'
-
-/**
- * The message a write refers to. It is found under every alias of the target chat (a message can be stored
- * under the LID of the chat), and a deleted one is refused. Its from_me, chat and sender come from the database.
- */
-function targetMessage(ctx: ToolContext, jid: string, messageId: string): MessageRow {
-  const row = ctx.store.getMessage(ctx.store.aliases(jid), messageId)
-  if (!row) throw new ToolError('message not found in this chat')
-  if (row.deleted) throw new ToolError('message was deleted')
-  return row
-}
 
 /** Exactly one emoji, or "" to remove the reaction. */
 function emojiOf(text: string): string {

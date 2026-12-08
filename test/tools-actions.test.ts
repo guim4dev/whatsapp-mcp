@@ -360,6 +360,57 @@ describe('get_messages and search_messages show the reply target and the reactio
   })
 })
 
+describe('send_message replies to one stored message of the same chat', () => {
+  it('quotes the stored message, with its key and its text, read from the database', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'Q1', 'pergunta original')
+    const r = await call(t.client, 'send_message', { to: ALICE, text: 'resposta', reply_to: 'Q1' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.sock.sendCalls).toHaveLength(1)
+    expect(t.sock.sendCalls[0]!.options).toEqual({ quoted: { key: { remoteJid: ALICE_PN, id: 'Q1', fromMe: false }, message: { conversation: 'pergunta original' } } })
+  })
+
+  it('names the sender in the quoted key of a group message', async () => {
+    const t = await setup()
+    seedText(t.store, GROUP, 'G1', 'oi grupo', { participant: ALICE_PN })
+    const r = await call(t.client, 'send_message', { to: GROUP, text: 'respondo', reply_to: 'G1' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.sock.sendCalls[0]!.options).toEqual({ quoted: { key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: ALICE_PN }, message: { conversation: 'oi grupo' } } })
+  })
+
+  it('sends no options when reply_to is not given', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: ALICE, text: 'oi' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.sock.sendCalls[0]!.options).toBeUndefined()
+  })
+
+  it('refuses a reply to a message of another chat, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, BOB_PN, 'B1', 'de outra conversa')
+    const r = await call(t.client, 'send_message', { to: ALICE, text: 'resposta', reply_to: 'B1' })
+    expect(errorOf(r)).toMatch(/not found in this chat/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses a reply to a deleted message, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'D1', 'apagada')
+    t.store.markDeleted(ALICE_PN, 'D1')
+    const r = await call(t.client, 'send_message', { to: ALICE, text: 'resposta', reply_to: 'D1' })
+    expect(errorOf(r)).toMatch(/deleted/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('applies the send policy first: a locked server sends nothing, even with a valid reply_to', async () => {
+    const t = await setup({ allowSend: false })
+    seedText(t.store, ALICE_PN, 'Q2', 'pergunta')
+    const r = await call(t.client, 'send_message', { to: ALICE, text: 'resposta', reply_to: 'Q2' })
+    expect(errorOf(r)).toMatch(/disabled/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+})
+
 describe('the log keeps no message text', () => {
   it('reacts, edits and deletes without writing the text to the log', async () => {
     const t = await setup()

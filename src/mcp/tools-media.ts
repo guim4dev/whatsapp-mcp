@@ -6,7 +6,7 @@ import type { SocketLike } from '../wa/connection.js'
 import { MediaExpiredError, asWAContent, decodeBase64, mediaLocationOk, messageKeyOf, mimeFromName, sniffMedia, type MediaFamily, type Sniffed } from '../wa/media.js'
 import { readOutboxFile } from '../wa/outbox.js'
 import { MAX_CAPTION, isGroupJid } from '../wa/send.js'
-import { ToolError, UNTRUSTED, readLimiter, requireLinked, requireOpen, resolveChat, wrap, wrapContent, writeGuarded, type ContentBlock, type ToolContext } from './tools-common.js'
+import { ToolError, UNTRUSTED, readLimiter, replyOptions, requireLinked, requireOpen, resolveChat, wrap, wrapContent, writeGuarded, type ContentBlock, type ToolContext } from './tools-common.js'
 
 export const MAX_MENTIONS = 5
 const MENTION_JID = /^(\d{5,20})@(s\.whatsapp\.net|lid)$/
@@ -22,6 +22,7 @@ type SendMediaArgs = {
   file_name?: string
   caption?: string
   mentions?: string[]
+  reply_to?: string
 }
 
 const FAMILY_OF: Record<Exclude<SendKind, 'document'>, MediaFamily> = { image: 'image', video: 'video', audio: 'audio', voice: 'audio' }
@@ -115,6 +116,7 @@ export function registerMediaTools(server: McpServer, ctx: ToolContext): void {
           .max(MAX_MENTIONS)
           .optional()
           .describe('group only: member jids to tag (<digits>@s.whatsapp.net or <digits>@lid); the caption must contain @<digits> for each'),
+        reply_to: z.string().min(1).max(200).optional().describe('id of one message of this chat to reply to; it is quoted in the answer'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
@@ -128,6 +130,7 @@ export function registerMediaTools(server: McpServer, ctx: ToolContext): void {
       if ((a.file === undefined) === (a.data_base64 === undefined)) throw new ToolError('give exactly one source: file (a name in the outbox folder) or data_base64')
       const loaded = a.file !== undefined ? fromOutbox(ctx, a.file) : inline(ctx, a.data_base64 ?? '')
       const mimetype = planMimetype(a.kind, loaded.sniffed, a.mimetype, a.file_name ?? a.file)
+      const options = replyOptions(ctx, target, a.reply_to) // the quoted message must be stored in this chat
       const sock = requireOpen(ctx)
       const mentions = await checkMentions(sock, target, a.caption ?? '', a.mentions)
       const { jid, result } = await writeGuarded(ctx, {
@@ -135,6 +138,7 @@ export function registerMediaTools(server: McpServer, ctx: ToolContext): void {
         kind: 'media',
         text: a.caption,
         content: asWAContent(contentOf(a, loaded.bytes, mimetype, mentions)),
+        options,
       })
       return {
         sent: true,

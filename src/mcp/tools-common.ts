@@ -3,6 +3,7 @@ import type { ChatRow, MessageRow, Store } from '../db.js'
 import type { AntiBanGuard } from '../wa/antiban.js'
 import type { Binding, LinkState, SocketLike, WAContent } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
+import { messageKeyOf, type WAMessageKey } from '../wa/media.js'
 import { OutboxError } from '../wa/outbox.js'
 import { SendBlocked, humanDelayMs, type SendGuard, type WriteKind } from '../wa/send.js'
 
@@ -244,16 +245,20 @@ export function assertStoredMediaLocation(fields: unknown): void {
   }
 }
 
+/** A stored message as Baileys quotes it: its key, and its text as a stand-in for its content. */
+export type QuotedMessage = { key: WAMessageKey; message: { conversation: string } }
+
 /**
  * One write as a tool builds it. A message passes `content`: exactly what reaches the socket. Any other write
  * (read receipt, chat state, presence, group admin) passes a send call to writeGuarded instead.
- * `text` is the message text or the caption, when there is one.
+ * `text` is the message text or the caption, when there is one. `options` (the quote of a reply) goes only with `content`.
  */
 export type WriteRequest = {
   target: string
   kind: WriteKind
   text?: string
   content?: WAContent
+  options?: { quoted?: QuotedMessage }
 }
 
 /** The socket call of one write. It gets the canonical target and the socket that the link check verified. */
@@ -285,7 +290,7 @@ export async function writeGuarded(ctx: ToolContext, req: WriteRequest, send?: W
     const sock = requireOpen(ctx) // guard.run already re-checked that the verified link did not change
     try {
       // One of the two is set (checked above): a message passes its content, any other write its send call.
-      return send ? await send(target, sock) : await sock.sendMessage(target, req.content as WAContent)
+      return send ? await send(target, sock) : await sock.sendMessage(target, req.content as WAContent, req.options)
     } catch (err) {
       ctx.antiban?.onSendError(err) // counts only a failed send, never a policy block
       throw err
@@ -293,6 +298,28 @@ export async function writeGuarded(ctx: ToolContext, req: WriteRequest, send?: W
   })
   ctx.antiban?.afterSend(jid, label)
   return { jid, result }
+}
+
+/**
+ * The message a write refers to, in one chat. It is found under every alias of the chat (a message can be stored
+ * under the LID of the chat), and a deleted one is refused. Its from_me, chat and sender come from the database.
+ */
+export function targetMessage(ctx: ToolContext, jid: string, messageId: string): MessageRow {
+  const row = ctx.store.getMessage(ctx.store.aliases(jid), messageId)
+  if (!row) throw new ToolError('message not found in this chat')
+  if (row.deleted) throw new ToolError('message was deleted')
+  return row
+}
+
+/** The quoted part of a reply: the stored message's key, and its text (empty for media without a caption). */
+export function quotedOf(row: MessageRow): QuotedMessage {
+  return { key: messageKeyOf(row), message: { conversation: row.text ?? '' } }
+}
+
+/** The options of a reply, or undefined when no reply_to is given. The quote is read from the database, never from the caller. */
+export function replyOptions(ctx: ToolContext, jid: string, replyTo: string | undefined): { quoted: QuotedMessage } | undefined {
+  if (replyTo === undefined) return undefined
+  return { quoted: quotedOf(targetMessage(ctx, jid, replyTo)) }
 }
 
 export type ReadLimiterOptions = { perMinute: number; perHour: number; now?: () => number }

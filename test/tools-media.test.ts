@@ -595,3 +595,41 @@ describe('get_media returns received media, read only', () => {
     take.mockRestore()
   })
 })
+
+describe('send_media replies to one stored message of the same chat', () => {
+  it('quotes the stored message, with its key and its text, read from the database', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir, 'tela.png'), PNG)
+    new Ingestor(t.store).onMessages([msg(ALICE_PN, 'RQ1', 'olha isto', Math.floor(T0 / 1000))])
+    const r = await call(t.client, 'send_media', { to: ALICE, kind: 'image', file: 'tela.png', reply_to: 'RQ1' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.sock.sendCalls[0]!.options).toEqual({ quoted: { key: { remoteJid: ALICE_PN, id: 'RQ1', fromMe: false }, message: { conversation: 'olha isto' } } })
+  })
+
+  it('quotes an empty text for a media message that has no caption', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir, 'tela.png'), PNG)
+    seed(t.store, 'RQ2', 'imageMessage', image)
+    const r = await call(t.client, 'send_media', { to: ALICE, kind: 'image', file: 'tela.png', reply_to: 'RQ2' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.sock.sendCalls[0]!.options).toEqual({ quoted: { key: { remoteJid: ALICE_PN, id: 'RQ2', fromMe: false }, message: { conversation: '' } } })
+  })
+
+  it('sends no options when reply_to is not given', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir, 'tela.png'), PNG)
+    expect((await call(t.client, 'send_media', { to: ALICE, kind: 'image', file: 'tela.png' })).isError).toBe(false)
+    expect(t.sock.sendCalls[0]!.options).toBeUndefined()
+  })
+
+  it('refuses a reply to a message of another chat or a deleted one, and sends nothing', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir, 'tela.png'), PNG)
+    seed(t.store, 'RQ3', 'imageMessage', image, { chat: BOB_PN })
+    seed(t.store, 'RQ4', 'imageMessage', image)
+    t.store.markDeleted(ALICE_PN, 'RQ4')
+    expect(errorOf(await call(t.client, 'send_media', { to: ALICE, kind: 'image', file: 'tela.png', reply_to: 'RQ3' }))).toMatch(/not found in this chat/)
+    expect(errorOf(await call(t.client, 'send_media', { to: ALICE, kind: 'image', file: 'tela.png', reply_to: 'RQ4' }))).toMatch(/deleted/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+})

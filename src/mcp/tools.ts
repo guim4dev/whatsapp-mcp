@@ -15,6 +15,7 @@ import {
   chatName,
   fmtChat,
   fmtMessage,
+  replyOptions,
   requireLinked,
   requireOpen,
   resolveChat,
@@ -262,11 +263,13 @@ export function createMcpServer(ctx: ToolContext): McpServer {
           .max(MAX_MENTIONS)
           .optional()
           .describe('group only: member jids to tag (<digits>@s.whatsapp.net or <digits>@lid); the text must contain @<digits> for each'),
+        reply_to: z.string().min(1).max(200).optional().describe('id of one message of this chat to reply to; it is quoted in the answer'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    wrap(async (a: { to: string; text: string; mentions?: string[] }) => {
+    wrap(async (a: { to: string; text: string; mentions?: string[]; reply_to?: string }) => {
       const canonical = guard.check(a.to, a.text) // policy errors first (disabled, not allowlisted, invalid)
+      const options = replyOptions(ctx, canonical, a.reply_to) // the quoted message must be stored in this chat
       const sock0 = requireOpen(ctx)
       const mentions = await checkMentions(sock0, canonical, a.text, a.mentions)
       const { jid, result } = await writeGuarded(ctx, {
@@ -274,6 +277,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
         kind: 'text',
         text: a.text,
         content: mentions ? { text: a.text, mentions } : { text: a.text },
+        options,
       })
       return { sent: true, to: jid, id: result?.key?.id ?? null, at: iso(Math.floor(Date.now() / 1000)) }
     }),
