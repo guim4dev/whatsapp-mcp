@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "MCP pessoal de acesso ao WhatsApp (aparelho vinculado) via Baileys",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.13"

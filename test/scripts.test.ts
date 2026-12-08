@@ -119,3 +119,21 @@ describe('parear_local.sh with fake curl and systemctl', () => {
     expect(recorded(r.calls)).toHaveLength(0)
   })
 })
+
+describe('proxy-tailnet.py: the listen address comes only from PROXY_BIND', () => {
+  const PROXY = path.join(ROOT, 'scripts/proxy-tailnet.py')
+  /** Refused cases exit before any socket opens. The timeout stops a wrong build from listening forever. */
+  const run = (bind?: string) =>
+    spawnSync('python3', [PROXY], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', ...(bind === undefined ? {} : { PROXY_BIND: bind }) }, timeout: 5000 })
+
+  it('exits 2 with a message that names PROXY_BIND when it is not set', () => {
+    const r = run()
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain('PROXY_BIND')
+  })
+
+  it('exits 2 for the wildcard addresses 0.0.0.0 and :: (all interfaces)', () => {
+    expect(run('0.0.0.0:1').status).toBe(2)
+    expect(run('[::]:1').status).toBe(2)
+  })
+})

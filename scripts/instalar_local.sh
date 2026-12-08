@@ -12,7 +12,7 @@ DATA="$HOME/.local/share/$SERVICE"
 CONF="$HOME/.config/$SERVICE"
 UNIT_DIR="$HOME/.config/systemd/user"
 PORT="${PORT:-3210}"
-# Build e npm ci: teto de 1 GiB e prioridade baixa (a omarchy tem pouca RAM livre).
+# Build e npm ci: teto de 1 GiB e prioridade baixa (máquinas com pouca RAM livre).
 SCOPE=(systemd-run --user --scope -p MemoryMax=1G --quiet nice -n 10)
 
 log() { echo "$*" >&2; }

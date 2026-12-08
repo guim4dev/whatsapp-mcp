@@ -19,14 +19,14 @@ Conferir: `hermes mcp test whatsapp` (deve conectar e listar 8 tools).
 
 ## Claude Code
 
-Na omarchy:
+Na máquina do servidor:
 
 ```sh
 claude mcp add --transport http --scope user whatsapp http://127.0.0.1:3210/mcp \
   --header "Authorization: Bearer $TOKEN"
 ```
 
-No Mac ou em outra máquina da tailnet, use o proxy (abaixo) e a URL `http://100.98.172.5:3211/mcp`.
+No Mac ou em outra máquina da tailnet, use o proxy (abaixo) e a URL `http://<ip-da-tailnet>:3211/mcp`.
 
 ## Codex
 
@@ -42,26 +42,33 @@ url = "http://127.0.0.1:3210/mcp"
 bearer_token_env_var = "WHATSAPP_MCP_TOKEN"
 ```
 
-E exporte `WHATSAPP_MCP_TOKEN` no ambiente (na omarchy: `~/.config/environment.d/50-whatsapp-mcp.conf`,
+E exporte `WHATSAPP_MCP_TOKEN` no ambiente (na máquina do servidor: `~/.config/environment.d/50-whatsapp-mcp.conf`,
 modo 600, e `systemctl --user set-environment WHATSAPP_MCP_TOKEN=...` para os terminais já abertos).
 
 ## Proxy da tailnet (Mac e outras máquinas)
 
 O bridge só escuta loopback e recusa Host que não seja local. O proxy em `scripts/proxy-tailnet.py`
-escuta em `100.98.172.5:3211`, reescreve o Host e repassa o `Authorization` para `127.0.0.1:3210`.
-O Bearer do MCP continua obrigatório; nunca exponha em `0.0.0.0` nem fora da tailnet.
+escuta no endereço de `PROXY_BIND`, por exemplo `<ip-da-tailnet>:3211`, reescreve o Host e repassa o `Authorization` para `UPSTREAM` (padrão `http://127.0.0.1:3210`).
+O Bearer do MCP continua obrigatório. Sem `PROXY_BIND`, o proxy não sobe. Nunca use `0.0.0.0` nem `::`, e não exponha o proxy fora da tailnet.
+
+Copie o script para o caminho que a unit usa:
+
+```sh
+install -D -m 644 scripts/proxy-tailnet.py ~/.local/lib/whatsapp-mcp/proxy-tailnet.py
+```
 
 Unit de usuário (`~/.config/systemd/user/whatsapp-mcp-proxy.service`):
 
 ```ini
 [Unit]
-Description=Proxy tailnet do MCP do WhatsApp (100.98.172.5:3211 -> 127.0.0.1:3210)
+Description=Proxy tailnet do MCP do WhatsApp (<ip-da-tailnet>:3211 -> 127.0.0.1:3210)
 After=network-online.target whatsapp-mcp.service
 Wants=whatsapp-mcp.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /home/guima/.local/lib/whatsapp-mcp/proxy-tailnet.py
+Environment=PROXY_BIND=<ip-da-tailnet>:3211
+ExecStart=/usr/bin/python3 %h/.local/lib/whatsapp-mcp/proxy-tailnet.py
 Restart=on-failure
 RestartSec=3
 
