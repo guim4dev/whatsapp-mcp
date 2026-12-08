@@ -66,7 +66,7 @@ async function setup(opts: SetupOpts = {}) {
   const antiban = opts.withAntiban === false ? null : new AntiBanGuard({ statePath: path.join(dir, 'antiban.json'), isOwner: () => true, log })
   const guard = new SendGuard(store, {
     allowSend: opts.allowSend ?? true,
-    allowlist: [ALICE_PN, BOB_PN],
+    allowlist: [ALICE_PN, BOB_PN, GROUP],
     perMinute: opts.perMinute ?? 50,
     perHour: 500,
     perDay: opts.perDay ?? 500,
@@ -178,6 +178,58 @@ describe('send_message with antiban', () => {
   })
 })
 
+describe('send_message to an allowlisted group with mentions', () => {
+  const ALICE_USER = ALICE_PN.split('@')[0]
+
+  it('sends to the group and passes the mentions of members whose @number is in the text', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: GROUP, text: `@${ALICE_USER} olha o link`, mentions: [ALICE_PN] })
+    expect(r.isError).toBe(false)
+    expect(r.data.to).toBe(GROUP)
+    expect(t.sock.sent).toEqual([{ jid: GROUP, text: `@${ALICE_USER} olha o link`, mentions: [ALICE_PN] }])
+  })
+
+  it('a plain message to the group has no mentions field', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_message', { to: GROUP, text: 'oi grupo' })).isError).toBe(false)
+    expect(t.sock.sent).toEqual([{ jid: GROUP, text: 'oi grupo' }])
+  })
+
+  it('refuses a mention of someone who is not a member, and sends nothing', async () => {
+    const t = await setup()
+    const user = BOB_PN.split('@')[0]
+    const r = await call(t.client, 'send_message', { to: GROUP, text: `@${user} oi`, mentions: [BOB_PN] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/not a member/)
+    expect(t.sock.sent).toHaveLength(0)
+    expect(t.antiban!.status(false).warmup.today_sent).toBe(0)
+  })
+
+  it('refuses a mention whose @number is missing from the text', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: GROUP, text: 'olha o link', mentions: [ALICE_PN] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/must contain @/)
+    expect(t.sock.sent).toHaveLength(0)
+  })
+
+  it('refuses mentions in a message to a person, and malformed mention jids', async () => {
+    const t = await setup()
+    const toPerson = await call(t.client, 'send_message', { to: ALICE, text: `@${ALICE_USER} oi`, mentions: [ALICE_PN] })
+    expect(toPerson.data.error).toMatch(/only in a group/)
+    const bad = await call(t.client, 'send_message', { to: GROUP, text: '@todos oi', mentions: ['todos'] })
+    expect(bad.data.error).toMatch(/mention/)
+    expect(t.sock.sent).toHaveLength(0)
+  })
+
+  it('a group that is not on the allowlist is refused before anything else', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: '120363000000000099@g.us', text: 'oi' })
+    expect(r.data.error).toMatch(/SEND_ALLOWLIST/)
+    expect(t.sock.sent).toHaveLength(0)
+  })
+})
+
 describe('read tools', () => {
   it('never call a method that marks messages, sends receipts or changes presence', async () => {
     const t = await setup()
@@ -239,6 +291,16 @@ describe('send_image', () => {
     expect((await call(locked.client, 'send_image', { to: ALICE, file: 'tela.png' })).data.error).toMatch(/disabled/)
     expect(t.sock.sentImages).toEqual([])
     expect(locked.sock.sentImages).toEqual([])
+  })
+
+  it('refuses a group, even one on the allowlist: send_image is for one person', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir!, 'tela.png'), PNG)
+    const r = await call(t.client, 'send_image', { to: GROUP, file: 'tela.png' })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/one person/)
+    expect(t.sock.sentImages).toEqual([])
+    expect(t.sock.sent).toEqual([])
   })
 
   it('never reads outside the outbox: paths, dot-dot, hidden files and symlinks are refused', async () => {

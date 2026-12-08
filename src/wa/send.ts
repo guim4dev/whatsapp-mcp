@@ -34,9 +34,29 @@ export function canonicalPn(target: string): string | null {
   return `${digits}${PN_SERVER}`
 }
 
+const GROUP_JID = /^\d{5,25}(-\d{5,15})?@g\.us$/
+
+/**
+ * Exact group jid ("<digits>@g.us" or "<creator>-<timestamp>@g.us"), or null. Names are never resolved.
+ * A group is a send target only when its exact jid is on SEND_ALLOWLIST.
+ */
+export function canonicalGroup(target: string): string | null {
+  const t = target.trim()
+  return GROUP_JID.test(t) ? t : null
+}
+
+/** Canonical send target: one individual phone number or one exact group jid. */
+export function canonicalTarget(target: string): string | null {
+  return canonicalPn(target) ?? canonicalGroup(target)
+}
+
+export function isGroupJid(jid: string): boolean {
+  return jid.endsWith('@g.us')
+}
+
 export type SendGuardOptions = {
   allowSend: boolean
-  /** Phone numbers / PN jids, and the explicit keyword "self" for the owner's own chat. */
+  /** Phone numbers / PN jids, exact group jids, and the explicit keyword "self" for the owner's own chat. */
   allowlist: string[]
   perMinute: number
   perHour: number
@@ -55,8 +75,8 @@ export type LinkBinding<B> = {
 /**
  * Policy for send_message. Every check must pass:
  * 1. ALLOW_SEND is on.
- * 2. The target is an individual phone-number jid that is on SEND_ALLOWLIST, or is the pinned
- *    account's own number and SEND_ALLOWLIST contains "self".
+ * 2. The target is an individual phone-number jid or an exact group jid that is on SEND_ALLOWLIST,
+ *    or is the pinned account's own number and SEND_ALLOWLIST contains "self".
  * 3. Rate limits per minute, hour and day, consumed atomically before the send and persisted in
  *    the database (restarts do not reset them; a lost reply still counts and is never retried).
  * 4. One send at a time.
@@ -74,7 +94,7 @@ export class SendGuard {
     this.allow = new Set(
       opts.allowlist
         .filter((a) => a.trim().toLowerCase() !== 'self')
-        .map(canonicalPn)
+        .map(canonicalTarget)
         .filter((j): j is string => !!j),
     )
   }
@@ -94,9 +114,9 @@ export class SendGuard {
     }
     if (!text || !text.trim()) throw new SendBlocked('invalid', 'text is empty')
     if (text.length > MAX_TEXT) throw new SendBlocked('invalid', `text is longer than ${MAX_TEXT} characters`)
-    const jid = canonicalPn(target)
+    const jid = canonicalTarget(target)
     if (!jid) {
-      throw new SendBlocked('invalid', 'target must be one phone number with country code (or <digits>@s.whatsapp.net); groups, LIDs and names are not accepted')
+      throw new SendBlocked('invalid', 'target must be one phone number with country code (or <digits>@s.whatsapp.net) or one exact group jid (<digits>@g.us); LIDs and names are not accepted')
     }
     const own = this.store.getMeta('account_pn')
     const isSelf = own !== null && own === jid
