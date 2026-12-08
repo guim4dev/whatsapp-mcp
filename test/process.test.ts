@@ -168,12 +168,13 @@ describe('built server as a process', () => {
     const auth = { ...J, ...viaProxy({ authorization: `Bearer ${MCP_TOKEN}` }) }
     expect((await req('POST', '/mcp', auth, `{"broken": "${CANARY}`)).status).toBe(400)
     const list = await req('POST', '/mcp', auth, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }))
-    expect(JSON.parse(list.text).result.tools).toHaveLength(8)
+    expect(JSON.parse(list.text).result.tools).toHaveLength(9)
     for (const [name, args] of [
       ['get_messages', { chat: `${CANARY} ${CANARY_NUM}` }],
       ['search_messages', { query: CANARY }],
       ['find_contact', { query: CANARY_NUM }],
       ['send_message', { to: CANARY_NUM, text: CANARY }],
+      ['send_image', { to: CANARY_NUM, file: CANARY, caption: CANARY }],
       ['no_such_tool', { x: CANARY }],
     ] as const) {
       const r = await req('POST', '/mcp', auth, JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }))

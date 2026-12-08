@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -30,7 +31,7 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
-type SetupOpts = { allowSend?: boolean; withAntiban?: boolean; perMinute?: number; perDay?: number }
+type SetupOpts = { allowSend?: boolean; withAntiban?: boolean; perMinute?: number; perDay?: number; outbox?: boolean }
 
 /**
  * An open, confirmed link behind the real MCP tools, over an in-memory transport.
@@ -70,7 +71,9 @@ async function setup(opts: SetupOpts = {}) {
     perHour: 500,
     perDay: opts.perDay ?? 500,
   })
-  const server: McpServer = createMcpServer({ store, conn, guard, antiban: antiban ?? undefined, timeZone: 'America/Sao_Paulo', sleep: async () => {} })
+  const outboxDir = opts.outbox === false ? undefined : path.join(dir, 'outbox')
+  if (outboxDir) fs.mkdirSync(outboxDir)
+  const server: McpServer = createMcpServer({ store, conn, guard, antiban: antiban ?? undefined, timeZone: 'America/Sao_Paulo', outboxDir, sleep: async () => {} })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   await server.connect(serverTransport)
   const client = new Client({ name: 'test', version: '1.0.0' })
@@ -79,7 +82,7 @@ async function setup(opts: SetupOpts = {}) {
     await client.close()
     conn.stop()
   })
-  return { store, conn, client, sock: sockets[0]!, antiban }
+  return { store, conn, client, sock: sockets[0]!, antiban, dir, outboxDir }
 }
 
 async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
@@ -205,5 +208,65 @@ describe('read tools', () => {
       expect(r.isError, name).toBe(false)
     }
     for (const spy of [...marks, sendMessage]) expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)])
+const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 2)])
+
+describe('send_image', () => {
+  it('sends a PNG from the outbox with its caption, under the same guard', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir!, 'tela.png'), PNG)
+    const r = await call(t.client, 'send_image', { to: ALICE, file: 'tela.png', caption: 'a agenda' })
+    expect(r.isError).toBe(false)
+    expect(t.sock.sentImages).toEqual([{ jid: ALICE_PN, bytes: PNG.length, mimetype: 'image/png', caption: 'a agenda' }])
+  })
+
+  it('detects JPEG by its bytes and sends without caption', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir!, 'foto.jpg'), JPG)
+    expect((await call(t.client, 'send_image', { to: ALICE, file: 'foto.jpg' })).isError).toBe(false)
+    expect(t.sock.sentImages[0]).toMatchObject({ mimetype: 'image/jpeg', caption: undefined })
+  })
+
+  it('refuses a number off the allowlist and a locked server, before reading the file', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir!, 'tela.png'), PNG)
+    expect((await call(t.client, 'send_image', { to: STRANGER, file: 'tela.png' })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    fs.writeFileSync(path.join(locked.outboxDir!, 'tela.png'), PNG)
+    expect((await call(locked.client, 'send_image', { to: ALICE, file: 'tela.png' })).data.error).toMatch(/disabled/)
+    expect(t.sock.sentImages).toEqual([])
+    expect(locked.sock.sentImages).toEqual([])
+  })
+
+  it('never reads outside the outbox: paths, dot-dot, hidden files and symlinks are refused', async () => {
+    const t = await setup()
+    const secret = path.join(t.dir, 'segredo.png')
+    fs.writeFileSync(secret, PNG)
+    fs.symlinkSync(secret, path.join(t.outboxDir!, 'link.png'))
+    for (const file of ['../segredo.png', '/etc/passwd', 'a/b.png', '.oculto.png', 'link.png', 'x..png']) {
+      const r = await call(t.client, 'send_image', { to: ALICE, file })
+      expect(r.isError, file).toBe(true)
+    }
+    expect(t.sock.sentImages).toEqual([])
+  })
+
+  it('refuses a file that is not PNG or JPEG, an empty file and a missing outbox', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir!, 'nota.png'), 'texto puro, nao imagem')
+    fs.writeFileSync(path.join(t.outboxDir!, 'vazio.png'), '')
+    expect((await call(t.client, 'send_image', { to: ALICE, file: 'nota.png' })).data.error).toMatch(/PNG and JPEG/)
+    expect((await call(t.client, 'send_image', { to: ALICE, file: 'vazio.png' })).data.error).toMatch(/bytes/)
+    const sem = await setup({ outbox: false })
+    expect((await call(sem.client, 'send_image', { to: ALICE, file: 'tela.png' })).data.error).toMatch(/not configured/)
+  })
+
+  it('spends the same send quota as send_message', async () => {
+    const t = await setup({ perDay: 1, withAntiban: false })
+    fs.writeFileSync(path.join(t.outboxDir!, 'tela.png'), PNG)
+    expect((await call(t.client, 'send_image', { to: ALICE, file: 'tela.png' })).isError).toBe(false)
+    expect((await call(t.client, 'send_message', { to: ALICE, text: 'oi' })).data.error).toMatch(/at most 1 per day/)
   })
 })

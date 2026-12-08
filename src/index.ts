@@ -1,6 +1,7 @@
 // FIRST import: silences console/stdout/stderr before any dependency (libsignal dumps session keys) loads.
 import { flushStray, setStraySink } from './quiet.js'
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import pino from 'pino'
 import makeWASocket, { Browsers, BufferJSON, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
@@ -41,6 +42,13 @@ const guard = new SendGuard(store, {
   perDay: config.sendRatePerDay,
   isOwner: owns,
 })
+
+/** Folder that send_image reads from: <DATA_DIR>/outbox, created on first use (owner only). */
+const outboxDir = (): string => {
+  const dir = path.join(config.dataDir, 'outbox')
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  return dir
+}
 
 const antiban = new AntiBanGuard({
   statePath: path.join(config.dataDir, 'antiban.json'),
@@ -102,7 +110,7 @@ const httpServer = createHttpServer({
   localPort: config.publicHost ? null : config.port,
   log,
   link: conn,
-  createMcp: () => createMcpServer({ store, conn, guard, antiban, timeZone: config.timeZone }),
+  createMcp: () => createMcpServer({ store, conn, guard, antiban, timeZone: config.timeZone, outboxDir: outboxDir() }),
 })
 
 function prune() {
