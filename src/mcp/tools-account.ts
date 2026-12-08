@@ -7,6 +7,8 @@ import { isGroupJid } from '../wa/send.js'
 import {
   FORWARD_MEDIA_KINDS,
   ToolError,
+  UNTRUSTED,
+  readLimiter,
   requireLinked,
   requireOpen,
   resolveChat,
@@ -17,12 +19,27 @@ import {
 } from './tools-common.js'
 
 /** The account and group tools, in registration order. tools.ts adds them to TOOL_NAMES. */
-export const ACCOUNT_TOOL_NAMES = ['forward_message', 'mark_read', 'mark_unread', 'archive_chat', 'pin_chat', 'mute_chat'] as const
+export const ACCOUNT_TOOL_NAMES = [
+  'forward_message',
+  'mark_read',
+  'mark_unread',
+  'archive_chat',
+  'pin_chat',
+  'mute_chat',
+  'get_profile',
+  'send_presence',
+] as const
 
 /** Optional calls of SocketLike (connection.ts) that these tools use. A socket build without one refuses. */
-type OptionalCall = 'readMessages' | 'chatModify'
+type OptionalCall = 'readMessages' | 'chatModify' | 'profilePictureUrl' | 'fetchStatus' | 'getBusinessProfile' | 'sendPresenceUpdate'
 
 const MS_PER_HOUR = 3_600_000
+const PRESENCE_STATES = ['composing', 'recording', 'paused', 'available', 'unavailable'] as const
+
+/** One row of fetchStatus: Baileys parses the status text and the time it was set. */
+type StatusRow = { status?: { status?: string | null; setAt?: unknown } }
+/** The fields of getBusinessProfile that the tool returns. */
+type BusinessProfile = { description?: string; category?: string; website?: unknown; email?: string }
 
 /** Refuses before any quota is spent: the verified socket lacks the call. */
 function requireCall(sock: SocketLike, name: OptionalCall): void {
@@ -34,6 +51,19 @@ function callSocket(sock: SocketLike, name: OptionalCall, ...args: unknown[]): P
   const fn: unknown = sock[name]
   if (typeof fn !== 'function') throw new ToolError('not supported by this socket')
   return (fn as (...a: unknown[]) => Promise<unknown>).apply(sock, args)
+}
+
+function hasCall(sock: SocketLike, name: OptionalCall): boolean {
+  return typeof sock[name] === 'function'
+}
+
+/** The answer of one read, or null when the socket fails: a read that fails leaves its field empty. */
+async function orNull<T>(read: () => Promise<T>): Promise<T | null> {
+  try {
+    return (await read()) ?? null
+  } catch {
+    return null
+  }
 }
 
 /** connection.ts types text and media sends only. The kinds built here use fields this server sets. */
@@ -211,6 +241,63 @@ export function registerAccountTools(server: McpServer, ctx: ToolContext): void 
       const mute = a.hours === 0 ? null : Date.now() + a.hours * MS_PER_HOUR
       await writeGuarded(ctx, { target: jid, kind: 'chat_state' }, (target, sock) => callSocket(sock, 'chatModify', { mute }, target))
       return { done: true, chat: jid, muted_hours: a.hours, mute_until: mute === null ? null : isoInZone(Math.floor(mute / 1000), timeZone) }
+    }),
+  )
+
+  server.registerTool(
+    'get_profile',
+    {
+      description: `Public profile of ONE contact or group: picture URL, status text and business profile (when it has one). Read only. Each call is one WhatsApp round trip, at most 10 per minute. ${UNTRUSTED}`,
+      inputSchema: { chat: z.string().min(1).max(200).describe('jid, phone number or chat name') },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    wrap(async (a: { chat: string }) => {
+      const { jid } = resolveChat(ctx, a.chat)
+      const sock = requireOpen(ctx)
+      requireCall(sock, 'profilePictureUrl')
+      requireCall(sock, 'fetchStatus')
+      readLimiter.take('profile')
+      const picture = await orNull(async () => (await callSocket(sock, 'profilePictureUrl', jid, 'image')) as string | undefined)
+      const rows = await orNull(async () => (await callSocket(sock, 'fetchStatus', jid)) as StatusRow[] | undefined)
+      const business = hasCall(sock, 'getBusinessProfile')
+        ? await orNull(async () => (await callSocket(sock, 'getBusinessProfile', jid)) as BusinessProfile | undefined)
+        : null
+      const row = Array.isArray(rows) ? rows[0] : undefined
+      const setAt = row?.status?.setAt
+      return {
+        notice: UNTRUSTED,
+        chat: jid,
+        picture_url: picture || null,
+        status: row?.status?.status ?? null,
+        status_set_at: setAt instanceof Date && setAt.getTime() > 0 ? isoInZone(Math.floor(setAt.getTime() / 1000), timeZone) : null,
+        business: business
+          ? {
+              description: business.description ?? null,
+              category: business.category ?? null,
+              website: Array.isArray(business.website) ? business.website : [],
+              email: business.email ?? null,
+            }
+          : null,
+      }
+    }),
+  )
+
+  server.registerTool(
+    'send_presence',
+    {
+      description:
+        'Sends a presence state to ONE chat: "composing", "recording", "paused", "available" or "unavailable". Presence is a visible signal for the contact, and the antiban guard watches it: use it only when the owner asks. "available" and "unavailable" change the online status of the account for everyone. LOCKED like send_message: needs ALLOW_SEND and the chat on the allowlist; spends quota.',
+      inputSchema: {
+        chat: z.string().min(1).max(40).describe('phone number with country code, or a group jid'),
+        state: z.enum(PRESENCE_STATES),
+      },
+      annotations: { ...writeAnnotations, idempotentHint: true },
+    },
+    wrap(async (a: { chat: string; state: (typeof PRESENCE_STATES)[number] }) => {
+      const jid = guard.checkTarget(a.chat)
+      requireCall(requireOpen(ctx), 'sendPresenceUpdate')
+      await writeGuarded(ctx, { target: jid, kind: 'presence' }, (target, sock) => callSocket(sock, 'sendPresenceUpdate', a.state, target))
+      return { done: true, chat: jid, state: a.state }
     }),
   )
 }

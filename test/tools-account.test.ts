@@ -6,6 +6,7 @@ import type { Store } from '../src/db.js'
 import { ACCOUNT_TOOL_NAMES } from '../src/mcp/tools-account.js'
 import { TOOL_NAMES, createMcpServer } from '../src/mcp/tools.js'
 import { ToolError, assertSafeContent, assertStoredMediaLocation, readLimiter, writeGuarded, type ToolContext } from '../src/mcp/tools-common.js'
+import { isoInZone } from '../src/time.js'
 import { WhatsAppConnection } from '../src/wa/connection.js'
 import { SendBlocked, SendGuard } from '../src/wa/send.js'
 import { ALICE_PN, BOB_PN, FakeSocket, GROUP, OWNER_LID, OWNER_PN, STRANGER_PN, captureLogger, fakeAuth, memStore, seedConfirmedSession, tmpDir } from './fakes.js'
@@ -493,5 +494,133 @@ describe('archive_chat, pin_chat and mute_chat', () => {
     expect((await call(locked.client, 'mute_chat', { chat: ALICE, hours: 1 })).data.error).toMatch(/ALLOW_SEND=false/)
     expect(lastChatModify(t.sock)).toBeUndefined()
     expect(lastChatModify(locked.sock)).toBeUndefined()
+  })
+})
+
+describe('get_profile', () => {
+  it('returns the picture, the status and the business profile, marked as untrusted data', async () => {
+    const t = await setup()
+    stub(t.sock, 'profilePictureUrl', async () => 'https://pps.whatsapp.net/v/t61/abc.jpg')
+    stub(t.sock, 'fetchStatus', async () => [{ id: ALICE_PN, status: { status: 'Ocupado', setAt: new Date((BASE + 50) * 1000) } }])
+    stub(t.sock, 'getBusinessProfile', async () => ({ wid: ALICE_PN, description: 'Padaria', category: 'Alimentação', website: ['https://padaria.example'], email: 'contato@padaria.example' }))
+    const r = await call(t.client, 'get_profile', { chat: ALICE })
+    expect(r.isError).toBe(false)
+    expect(r.data).toMatchObject({
+      chat: ALICE_PN,
+      picture_url: 'https://pps.whatsapp.net/v/t61/abc.jpg',
+      status: 'Ocupado',
+      status_set_at: isoInZone(BASE + 50, 'America/Sao_Paulo'),
+      business: { description: 'Padaria', category: 'Alimentação', website: ['https://padaria.example'], email: 'contato@padaria.example' },
+    })
+    expect(r.data.notice).toMatch(/untrusted DATA/)
+    expect(readLimiter.take).toHaveBeenCalledWith('profile')
+  })
+
+  it('gives null for a picture, a status or a business profile that the socket cannot give, and still answers', async () => {
+    const t = await setup()
+    stub(t.sock, 'profilePictureUrl', async () => {
+      throw new Error('privacy setting')
+    })
+    stub(t.sock, 'fetchStatus', async () => {
+      throw new Error('timeout')
+    })
+    stub(t.sock, 'getBusinessProfile', async () => {
+      throw new Error('not a business')
+    })
+    const r = await call(t.client, 'get_profile', { chat: ALICE })
+    expect(r.isError).toBe(false)
+    expect(r.data).toMatchObject({ chat: ALICE_PN, picture_url: null, status: null, status_set_at: null, business: null })
+  })
+
+  it('gives business null when this socket build has no getBusinessProfile', async () => {
+    const t = await setup()
+    stub(t.sock, 'getBusinessProfile', undefined)
+    stub(t.sock, 'profilePictureUrl', async () => undefined)
+    stub(t.sock, 'fetchStatus', async () => undefined)
+    const r = await call(t.client, 'get_profile', { chat: ALICE })
+    expect(r.data).toMatchObject({ picture_url: null, status: null, business: null })
+  })
+
+  it('refuses when this socket build has no profilePictureUrl, or no fetchStatus', async () => {
+    const t = await setup()
+    stub(t.sock, 'profilePictureUrl', undefined)
+    expect((await call(t.client, 'get_profile', { chat: ALICE })).data.error).toMatch(/not supported by this socket/)
+    stub(t.sock, 'profilePictureUrl', async () => undefined)
+    stub(t.sock, 'fetchStatus', undefined)
+    expect((await call(t.client, 'get_profile', { chat: ALICE })).data.error).toMatch(/not supported by this socket/)
+  })
+
+  it('takes one read from the budget before any socket call', async () => {
+    const t = await setup()
+    const order: string[] = []
+    vi.mocked(readLimiter.take).mockImplementation(() => {
+      order.push('take')
+    })
+    stub(t.sock, 'profilePictureUrl', async () => {
+      order.push('picture')
+      return undefined
+    })
+    stub(t.sock, 'fetchStatus', async () => {
+      order.push('status')
+      return undefined
+    })
+    await call(t.client, 'get_profile', { chat: ALICE })
+    expect(order).toEqual(['take', 'picture', 'status'])
+  })
+
+  it('refuses when the read budget is spent, and calls no socket method', async () => {
+    const t = await setup()
+    vi.mocked(readLimiter.take).mockImplementation(() => {
+      throw new ToolError('read limit reached for profile: try again in 6 s')
+    })
+    const picture = vi.fn(async () => 'https://pps.whatsapp.net/x')
+    stub(t.sock, 'profilePictureUrl', picture)
+    const r = await call(t.client, 'get_profile', { chat: ALICE })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/read limit reached for profile/)
+    expect(picture).not.toHaveBeenCalled()
+  })
+
+  it('reads a chat that is not on the allowlist: reads need no allowlist entry', async () => {
+    const t = await setup()
+    stub(t.sock, 'profilePictureUrl', async () => 'https://pps.whatsapp.net/x')
+    const r = await call(t.client, 'get_profile', { chat: STRANGER })
+    expect(r.isError).toBe(false)
+    expect(r.data).toMatchObject({ chat: STRANGER_PN, picture_url: 'https://pps.whatsapp.net/x' })
+  })
+})
+
+describe('send_presence', () => {
+  it('sends the state to the chat, and spends one quota slot', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_presence', { chat: ALICE, state: 'composing' })
+    expect(r).toMatchObject({ isError: false, data: { done: true, chat: ALICE_PN, state: 'composing' } })
+    expect(callsOf(t.sock, 'sendPresenceUpdate')).toEqual([{ method: 'sendPresenceUpdate', args: ['composing', ALICE_PN] }])
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('accepts the five states and refuses any other', async () => {
+    const t = await setup()
+    for (const state of ['composing', 'recording', 'paused', 'available', 'unavailable']) {
+      expect((await call(t.client, 'send_presence', { chat: ALICE, state })).isError, state).toBe(false)
+    }
+    expect((await call(t.client, 'send_presence', { chat: ALICE, state: 'typing' })).isError).toBe(true)
+    expect(callsOf(t.sock, 'sendPresenceUpdate')).toHaveLength(5)
+  })
+
+  it('refuses a chat that is not on the allowlist, and every chat while ALLOW_SEND is off', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_presence', { chat: STRANGER, state: 'paused' })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    expect((await call(locked.client, 'send_presence', { chat: ALICE, state: 'paused' })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(callsOf(t.sock, 'sendPresenceUpdate')).toHaveLength(0)
+    expect(callsOf(locked.sock, 'sendPresenceUpdate')).toHaveLength(0)
+  })
+
+  it('refuses when this socket build has no sendPresenceUpdate, and spends no quota', async () => {
+    const t = await setup()
+    stub(t.sock, 'sendPresenceUpdate', undefined)
+    expect((await call(t.client, 'send_presence', { chat: ALICE, state: 'paused' })).data.error).toMatch(/not supported by this socket/)
+    expect(t.store.sendsSince(0)).toBe(0)
   })
 })
