@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import type { ChatKind } from '../db.js'
+import type { ChatKind, MessageRow } from '../db.js'
 import { maskJid } from '../log.js'
 import { isoInZone, parseWhen } from '../time.js'
 import { normalizeJid } from '../wa/ingest.js'
@@ -43,6 +43,24 @@ export const TOOL_NAMES = [
   'edit_message',
   'delete_message',
 ] as const
+
+type Reaction = { sender: string; emoji: string }
+
+/**
+ * Reply target and reactions of each message, for get_messages and search_messages. The reactions are read with
+ * one query per chat, so a message id that repeats in another chat never takes the reactions of that chat.
+ */
+function replyAndReactions(ctx: ToolContext, rows: MessageRow[]): (m: MessageRow) => { reply_to: string | null; reactions: Reaction[] } {
+  const idsByChat = new Map<string, string[]>()
+  for (const m of rows) idsByChat.set(m.chat_jid, [...(idsByChat.get(m.chat_jid) ?? []), m.id])
+  const byChat = new Map<string, Map<string, Reaction[]>>()
+  for (const [chat, ids] of idsByChat) {
+    const perMessage = new Map<string, Reaction[]>()
+    for (const r of ctx.store.getReactions([chat], ids)) perMessage.set(r.msg_id, [...(perMessage.get(r.msg_id) ?? []), { sender: r.sender, emoji: r.emoji }])
+    byChat.set(chat, perMessage)
+  }
+  return (m) => ({ reply_to: m.quoted_id ?? null, reactions: byChat.get(m.chat_jid)?.get(m.id) ?? [] })
+}
 
 export function createMcpServer(ctx: ToolContext): McpServer {
   const { store, conn, guard, timeZone, antiban } = ctx
@@ -115,10 +133,11 @@ export function createMcpServer(ctx: ToolContext): McpServer {
         before: a.before ? parseWhen(a.before) : undefined,
         after: a.after ? parseWhen(a.after) : undefined,
       })
+      const shape = replyAndReactions(ctx, rows)
       return {
         notice: UNTRUSTED,
         chat: { jid, name: chatName(ctx, jid) },
-        messages: rows.map((m) => fmtMessage(ctx, m)),
+        messages: rows.map((m) => ({ ...fmtMessage(ctx, m), ...shape(m) })),
         next_before: rows.length === a.limit && rows[0] ? iso(rows[0].ts) : null,
       }
     }),
@@ -147,7 +166,8 @@ export function createMcpServer(ctx: ToolContext): McpServer {
         until: a.until ? parseWhen(a.until) : undefined,
         limit: a.limit,
       })
-      return { notice: UNTRUSTED, results: rows.map((m) => ({ ...fmtMessage(ctx, m), chat_name: chatName(ctx, m.chat_jid) })) }
+      const shape = replyAndReactions(ctx, rows)
+      return { notice: UNTRUSTED, results: rows.map((m) => ({ ...fmtMessage(ctx, m), ...shape(m), chat_name: chatName(ctx, m.chat_jid) })) }
     }),
   )
 

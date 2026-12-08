@@ -264,3 +264,68 @@ describe('delete_message removes only your own message, for everyone', () => {
     expect(locked.sock.sendCalls).toEqual([])
   })
 })
+
+describe('get_messages and search_messages show the reply target and the reactions', () => {
+  const RECENT = NOW_S - 120
+
+  it('a reply shows the id it replies to, and each message shows its reactions with sender and emoji', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'P1', 'qual a agenda?', { ts: RECENT })
+    new Ingestor(t.store).onMessages([{ key: { remoteJid: ALICE_PN, id: 'P2', fromMe: false }, message: { extendedTextMessage: { text: 'as dez', contextInfo: { stanzaId: 'P1' } } }, messageTimestamp: RECENT + 30 }])
+    new Ingestor(t.store).onReactions([{ key: { remoteJid: ALICE_PN, id: 'P1', fromMe: false }, reaction: { text: '👍', key: { remoteJid: ALICE_PN, id: 'R1', fromMe: false } } }])
+    const r = await call(t.client, 'get_messages', { chat: ALICE })
+    expect(r.isError, errorOf(r)).toBe(false)
+    const byId = Object.fromEntries((r.data.messages as any[]).map((m) => [m.id, m]))
+    expect(byId.P1).toMatchObject({ text: 'qual a agenda?', reply_to: null, reactions: [{ sender: ALICE_PN, emoji: '👍' }] })
+    expect(byId.P2).toMatchObject({ text: 'as dez', reply_to: 'P1', reactions: [] })
+  })
+
+  it('a removed reaction is not shown', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'P3', 'curtida')
+    new Ingestor(t.store).onReactions([{ key: { remoteJid: ALICE_PN, id: 'P3', fromMe: false }, reaction: { text: '👍', key: { remoteJid: ALICE_PN, id: 'R2', fromMe: false } } }])
+    new Ingestor(t.store).onReactions([{ key: { remoteJid: ALICE_PN, id: 'P3', fromMe: false }, reaction: { text: '', key: { remoteJid: ALICE_PN, id: 'R3', fromMe: false } } }])
+    const r = await call(t.client, 'get_messages', { chat: ALICE })
+    expect((r.data.messages as any[]).find((m) => m.id === 'P3')).toMatchObject({ reactions: [] })
+  })
+
+  it('search shows reply_to and reactions, and a message id repeated in another chat keeps its own reactions', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'Q1', 'relatorio mensal da equipe')
+    seedText(t.store, BOB_PN, 'Q1', 'relatorio mensal do bob')
+    new Ingestor(t.store).onReactions([{ key: { remoteJid: ALICE_PN, id: 'Q1', fromMe: false }, reaction: { text: '❤️', key: { remoteJid: ALICE_PN, id: 'RQ', fromMe: false } } }])
+    const r = await call(t.client, 'search_messages', { query: 'relatorio' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    const results = r.data.results as any[]
+    expect(results.find((m) => m.chat === ALICE_PN)).toMatchObject({ id: 'Q1', reply_to: null, reactions: [{ sender: ALICE_PN, emoji: '❤️' }] })
+    expect(results.find((m) => m.chat === BOB_PN)).toMatchObject({ id: 'Q1', reactions: [] })
+  })
+
+  it('the output never contains a media key, a direct path or a URL', async () => {
+    const t = await setup()
+    new Ingestor(t.store).onMessages([
+      {
+        key: { remoteJid: ALICE_PN, id: 'I1', fromMe: false },
+        message: {
+          imageMessage: {
+            mimetype: 'image/png',
+            fileLength: 1234,
+            url: 'https://mmg.whatsapp.net/SYNTH/x.enc',
+            directPath: '/v/t62.7118-24/SYNTH-PATH.enc',
+            mediaKey: Buffer.alloc(32, 9),
+            fileSha256: Buffer.alloc(32, 3),
+            fileEncSha256: Buffer.alloc(32, 4),
+          },
+        },
+        messageTimestamp: NOW_S,
+      },
+    ])
+    const r = await call(t.client, 'get_messages', { chat: ALICE })
+    expect(r.data.messages[0]).toMatchObject({ id: 'I1', type: 'image' })
+    const raw = JSON.stringify(r.data)
+    expect(raw).not.toContain('mmg.whatsapp.net')
+    expect(raw).not.toContain('SYNTH-PATH')
+    expect(raw).not.toContain(Buffer.alloc(32, 9).toString('base64'))
+    expect(raw).not.toMatch(/mediaKey|directPath|"url"/)
+  })
+})
