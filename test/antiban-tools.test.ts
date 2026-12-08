@@ -65,7 +65,7 @@ async function setup(opts: SetupOpts = {}) {
   const antiban = opts.withAntiban === false ? null : new AntiBanGuard({ statePath: path.join(dir, 'antiban.json'), isOwner: () => true, log })
   const guard = new SendGuard(store, {
     allowSend: opts.allowSend ?? true,
-    allowlist: [ALICE_PN, BOB_PN],
+    allowlist: [ALICE_PN, BOB_PN, GROUP],
     perMinute: opts.perMinute ?? 50,
     perHour: 500,
     perDay: opts.perDay ?? 500,
@@ -172,6 +172,58 @@ describe('send_message with antiban', () => {
     expect(ninth.isError).toBe(true)
     expect(ninth.data.error).toMatch(/rate limit window is full/)
     expect(t.sock.sent).toHaveLength(8)
+  })
+})
+
+describe('send_message to an allowlisted group with mentions', () => {
+  const ALICE_USER = ALICE_PN.split('@')[0]
+
+  it('sends to the group and passes the mentions of members whose @number is in the text', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: GROUP, text: `@${ALICE_USER} olha o link`, mentions: [ALICE_PN] })
+    expect(r.isError).toBe(false)
+    expect(r.data.to).toBe(GROUP)
+    expect(t.sock.sent).toEqual([{ jid: GROUP, text: `@${ALICE_USER} olha o link`, mentions: [ALICE_PN] }])
+  })
+
+  it('a plain message to the group has no mentions field', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_message', { to: GROUP, text: 'oi grupo' })).isError).toBe(false)
+    expect(t.sock.sent).toEqual([{ jid: GROUP, text: 'oi grupo' }])
+  })
+
+  it('refuses a mention of someone who is not a member, and sends nothing', async () => {
+    const t = await setup()
+    const user = BOB_PN.split('@')[0]
+    const r = await call(t.client, 'send_message', { to: GROUP, text: `@${user} oi`, mentions: [BOB_PN] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/not a member/)
+    expect(t.sock.sent).toHaveLength(0)
+    expect(t.antiban!.status(false).warmup.today_sent).toBe(0)
+  })
+
+  it('refuses a mention whose @number is missing from the text', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: GROUP, text: 'olha o link', mentions: [ALICE_PN] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/must contain @/)
+    expect(t.sock.sent).toHaveLength(0)
+  })
+
+  it('refuses mentions in a message to a person, and malformed mention jids', async () => {
+    const t = await setup()
+    const toPerson = await call(t.client, 'send_message', { to: ALICE, text: `@${ALICE_USER} oi`, mentions: [ALICE_PN] })
+    expect(toPerson.data.error).toMatch(/only in a group/)
+    const bad = await call(t.client, 'send_message', { to: GROUP, text: '@todos oi', mentions: ['todos'] })
+    expect(bad.data.error).toMatch(/mention/)
+    expect(t.sock.sent).toHaveLength(0)
+  })
+
+  it('a group that is not on the allowlist is refused before anything else', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_message', { to: '120363000000000099@g.us', text: 'oi' })
+    expect(r.data.error).toMatch(/SEND_ALLOWLIST/)
+    expect(t.sock.sent).toHaveLength(0)
   })
 })
 
