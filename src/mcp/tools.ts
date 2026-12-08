@@ -6,7 +6,7 @@ import { isoInZone, parseWhen } from '../time.js'
 import { normalizeJid } from '../wa/ingest.js'
 import { readOutboxImage } from '../wa/outbox.js'
 import { MAX_CAPTION, isGroupJid } from '../wa/send.js'
-import { registerAccountTools } from './tools-account.js'
+import { ACCOUNT_TOOL_NAMES, registerAccountTools } from './tools-account.js'
 import { registerActionTools } from './tools-actions.js'
 import { MAX_MENTIONS, checkMentions, registerMediaTools } from './tools-media.js'
 import {
@@ -42,6 +42,7 @@ export const TOOL_NAMES = [
   'react',
   'edit_message',
   'delete_message',
+  ...ACCOUNT_TOOL_NAMES,
 ] as const
 
 type Reaction = { sender: string; emoji: string }

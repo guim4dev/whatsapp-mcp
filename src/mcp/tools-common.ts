@@ -180,41 +180,102 @@ export function fmtChat(ctx: ToolContext, c: ChatRow) {
 
 const MEDIA_FIELDS = new Set(['image', 'video', 'audio', 'document', 'sticker'])
 const REFUSED_KEYS = new Set(['url', 'directPath'])
+/** Media submessages of a forward. Their download fields come from the database, see assertStoredMediaLocation. */
+export const FORWARD_MEDIA_KINDS: ReadonlySet<string> = new Set(['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'])
+const NO_KEYS: ReadonlySet<string> = new Set()
+const MEDIA_LOCATION_KEYS: ReadonlySet<string> = new Set(['url', 'directPath'])
 
 /**
  * Refuses content that could make the WhatsApp library fetch or read something by itself: a "url" or
  * "directPath" key at any depth, or a media field that is not a Buffer (a string path, a file: or http:
  * string, or an object). Every write runs this first, so a refused write spends no quota.
+ * One exception: `forward.message` carries stored download fields. Each media submessage in it must pass
+ * assertStoredMediaLocation, and no other url or directPath key may appear in a forward.
  */
 export function assertSafeContent(content: unknown): void {
   if (content === null || typeof content !== 'object') throw new ToolError('content must be an object')
   const seen = new Set<object>()
-  const walk = (node: object): void => {
+  const walk = (node: object, allowed: ReadonlySet<string> = NO_KEYS): void => {
     if (Buffer.isBuffer(node) || ArrayBuffer.isView(node) || seen.has(node)) return
     seen.add(node)
     for (const [key, value] of Object.entries(node)) {
-      if (REFUSED_KEYS.has(key)) throw new ToolError(`content key "${key}" is refused: send media as a Buffer, never as a URL or a path`)
+      if (REFUSED_KEYS.has(key) && !allowed.has(key)) throw new ToolError(`content key "${key}" is refused: send media as a Buffer, never as a URL or a path`)
       if (MEDIA_FIELDS.has(key) && !Buffer.isBuffer(value)) throw new ToolError(`media field "${key}" must be a Buffer, not a string, a URL or an object`)
       if (value !== null && typeof value === 'object') walk(value)
     }
   }
-  walk(content)
+  const { forward, ...rest } = content as Record<string, unknown>
+  walk(rest)
+  if (forward === undefined) return
+  if (typeof forward !== 'object' || forward === null) throw new ToolError('forward must be an object')
+  const { message, ...envelope } = forward as Record<string, unknown>
+  walk(envelope)
+  if (typeof message !== 'object' || message === null) throw new ToolError('forward.message must be an object')
+  for (const [key, value] of Object.entries(message)) {
+    if (FORWARD_MEDIA_KINDS.has(key)) {
+      assertStoredMediaLocation(value)
+      walk(value as object, MEDIA_LOCATION_KEYS)
+    } else {
+      walk({ [key]: value })
+    }
+  }
 }
 
-/** One write as a tool builds it. `content` is exactly what reaches the socket; `text` is the message text or the caption, when there is one. */
+/**
+ * A stored media location may go into a forward only when it points at a WhatsApp media server: an https
+ * url whose host ends in ".whatsapp.net" (no credentials, no port), and a directPath that is one absolute
+ * path (starts with "/", not "//", no "@"). Nothing here is read from the agent: the fields come from the database.
+ */
+export function assertStoredMediaLocation(fields: unknown): void {
+  if (typeof fields !== 'object' || fields === null) throw new ToolError('stored media has no download fields')
+  const { url, directPath } = fields as { url?: unknown; directPath?: unknown }
+  if (typeof directPath !== 'string' || !directPath.startsWith('/') || directPath.startsWith('//') || directPath.includes('@')) {
+    throw new ToolError('stored media has an unsafe directPath: it must be one absolute path')
+  }
+  if (typeof url !== 'string') throw new ToolError('stored media has no url')
+  let location: URL
+  try {
+    location = new URL(url)
+  } catch {
+    throw new ToolError('stored media has an invalid url')
+  }
+  if (location.protocol !== 'https:' || !location.hostname.endsWith('.whatsapp.net') || location.username || location.password || location.port) {
+    throw new ToolError('stored media url is not on a WhatsApp media server')
+  }
+}
+
+/**
+ * One write as a tool builds it. A message passes `content`: exactly what reaches the socket. Any other write
+ * (read receipt, chat state, presence, group admin) passes a send call to writeGuarded instead.
+ * `text` is the message text or the caption, when there is one.
+ */
 export type WriteRequest = {
   target: string
   kind: WriteKind
   text?: string
-  content: WAContent
+  content?: WAContent
 }
 
+/** The socket call of one write. It gets the canonical target and the socket that the link check verified. */
+export type WriteSend<T = unknown> = (target: string, sock: SocketLike) => Promise<T>
+
+/** What sendMessage answers: the key of the sent message. */
+export type SentMessage = { key?: { id?: string | null } } | undefined
+
+/** What a write returns: the canonical target it went to, and what the socket answered. */
+export type WriteDone<T> = { jid: string; result: T }
+
+/** A message write: `content` goes to sendMessage exactly as built. */
+export function writeGuarded(ctx: ToolContext, req: WriteRequest & { content: WAContent }): Promise<WriteDone<SentMessage>>
+/** Any other write: `send` makes the socket call. */
+export function writeGuarded<T>(ctx: ToolContext, req: WriteRequest, send: WriteSend<T>): Promise<WriteDone<T>>
 /**
  * The one write path of the server. Order: the content check (no policy, no quota), the policy check,
  * the verified socket, antiban pacing, then guard.run (quota, human delay, link re-check) and the send.
  */
-export async function writeGuarded(ctx: ToolContext, req: WriteRequest) {
-  assertSafeContent(req.content)
+export async function writeGuarded(ctx: ToolContext, req: WriteRequest, send?: WriteSend): Promise<WriteDone<unknown>> {
+  if (req.content !== undefined) assertSafeContent(req.content)
+  if ((req.content === undefined) === (send === undefined)) throw new ToolError('internal: a write needs exactly one of content or a send call')
   const canonical = ctx.guard.checkWrite(req.target, { kind: req.kind, text: req.text })
   requireOpen(ctx)
   const label = req.text ?? req.kind
@@ -223,7 +284,8 @@ export async function writeGuarded(ctx: ToolContext, req: WriteRequest) {
   const { jid, result } = await ctx.guard.run(req.target, { kind: req.kind, text: req.text }, ctx.conn, Math.max(humanDelayMs(), pacing), sleep, async (target) => {
     const sock = requireOpen(ctx) // guard.run already re-checked that the verified link did not change
     try {
-      return await sock.sendMessage(target, req.content)
+      // One of the two is set (checked above): a message passes its content, any other write its send call.
+      return send ? await send(target, sock) : await sock.sendMessage(target, req.content as WAContent)
     } catch (err) {
       ctx.antiban?.onSendError(err) // counts only a failed send, never a policy block
       throw err
