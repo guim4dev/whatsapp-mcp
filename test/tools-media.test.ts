@@ -145,7 +145,7 @@ async function setup(opts: SetupOpts = {}) {
   const authDir = path.join(dir, 'auth')
   seedConfirmedSession(authDir)
   const store = memStore()
-  const { log } = captureLogger()
+  const { log, lines } = captureLogger()
   const sockets: FakeSocket[] = []
   const conn = new WhatsAppConnection({
     authDir,
@@ -195,7 +195,7 @@ async function setup(opts: SetupOpts = {}) {
     await client.close()
     conn.stop()
   })
-  return { store, conn, client, sock: sockets[0]!, dir, outboxDir }
+  return { store, conn, client, sock: sockets[0]!, dir, outboxDir, lines }
 }
 
 /** Calls a tool. A schema refusal from the SDK is plain text, not JSON: it comes back as { error }. */
@@ -214,6 +214,16 @@ async function call(client: Client, name: string, args: Record<string, unknown> 
 const errorOf = (r: { data: Record<string, any> }) => String(r.data.error ?? '')
 
 describe('send_media sends the type that the bytes show', () => {
+  it('keeps the caption and the base64 out of the log', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_media', { to: ALICE, kind: 'image', data_base64: PNG.toString('base64'), caption: 'legenda-sigilosa-321' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.lines.length).toBeGreaterThan(0)
+    const log = t.lines.join('\n')
+    expect(log).not.toContain('legenda-sigilosa-321')
+    expect(log).not.toContain(PNG.toString('base64'))
+  })
+
   it('sends an image from the outbox with its caption, and only the Buffer and the fields of that message', async () => {
     const t = await setup()
     fs.writeFileSync(path.join(t.outboxDir, 'tela.png'), PNG)
@@ -421,6 +431,17 @@ const getMedia = (t: { client: Client }, message_id: string, extra: Record<strin
 const textOf = (r: { content: { type: string; text?: string }[] }) => JSON.parse(r.content[0]!.text ?? '{}') as Record<string, any>
 
 describe('get_media returns received media, read only', () => {
+  it('keeps the bytes, the caption and the base64 out of the log', async () => {
+    const t = await setup({ downloadMedia: async () => PNG })
+    seed(t.store, 'LG1', 'imageMessage', { ...image, caption: 'legenda-recebida-654' })
+    const r = await getMedia(t, 'LG1')
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(t.lines.length).toBeGreaterThan(0)
+    const log = t.lines.join('\n')
+    expect(log).not.toContain('legenda-recebida-654')
+    expect(log).not.toContain(PNG.toString('base64'))
+  })
+
   it('returns an image as an image block after its metadata, and downloads with the stored key and location', async () => {
     const seen: any[] = []
     const t = await setup({

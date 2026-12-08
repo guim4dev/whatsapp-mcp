@@ -16,6 +16,7 @@ const NOW_S = Math.floor(T0 / 1000)
 const ALICE = '5500000000002'
 const BOB = '5500000000003'
 const STRANGER = '5500000000099'
+const OTHER_GROUP = '120363000000000099@g.us'
 
 const flush = () => new Promise((r) => setImmediate(r))
 const cleanups: (() => Promise<void>)[] = []
@@ -38,7 +39,7 @@ async function setup(opts: SetupOpts = {}) {
   const authDir = path.join(dir, 'auth')
   seedConfirmedSession(authDir)
   const store = memStore()
-  const { log } = captureLogger()
+  const { log, lines } = captureLogger()
   const sockets: FakeSocket[] = []
   const conn = new WhatsAppConnection({
     authDir,
@@ -75,7 +76,7 @@ async function setup(opts: SetupOpts = {}) {
     await client.close()
     conn.stop()
   })
-  return { store, conn, client, sock: sockets[0]! }
+  return { store, conn, client, sock: sockets[0]!, lines }
 }
 
 /** Calls a tool. A schema refusal from the SDK is plain text, not JSON: it comes back as { error }. */
@@ -174,6 +175,13 @@ describe('react sends one reaction, with the key read from the database', () => 
     expect(t.sock.sendCalls).toEqual([])
   })
 
+  it('refuses a group that is not on the allowlist, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, GROUP, 'G9', 'mensagem do grupo')
+    expect(errorOf(await call(t.client, 'react', { chat: OTHER_GROUP, message_id: 'G9', emoji: '👍' }))).toMatch(/SEND_ALLOWLIST/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
   it('spends the same send quota as send_message', async () => {
     const t = await setup({ perDay: 1 })
     seedText(t.store, ALICE_PN, 'M1', 'oi')
@@ -223,6 +231,21 @@ describe('edit_message changes only your own text, up to 15 minutes after sendin
     expect(t.sock.sendCalls).toEqual([])
   })
 
+  it('refuses a group that is not on the allowlist, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, GROUP, 'E9', 'mensagem do grupo', { fromMe: true })
+    expect(errorOf(await call(t.client, 'edit_message', { chat: OTHER_GROUP, message_id: 'E9', text: 'troca' }))).toMatch(/SEND_ALLOWLIST/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('spends the same send quota as send_message, so a delete after an edit is refused', async () => {
+    const t = await setup({ perDay: 1 })
+    seedText(t.store, ALICE_PN, 'E8', 'oi', { fromMe: true })
+    expect((await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E8', text: 'troca' })).isError).toBe(false)
+    expect(errorOf(await call(t.client, 'delete_message', { chat: ALICE, message_id: 'E8' }))).toMatch(/at most 1 per day/)
+    expect(t.sock.sendCalls).toHaveLength(1)
+  })
+
   it('refuses while sending is off, and sends nothing', async () => {
     const locked = await setup({ allowSend: false })
     seedText(locked.store, ALICE_PN, 'E7', 'oi', { fromMe: true })
@@ -254,6 +277,13 @@ describe('delete_message removes only your own message, for everyone', () => {
     t.store.markDeleted(ALICE_PN, 'X3')
     expect(errorOf(await call(t.client, 'delete_message', { chat: ALICE, message_id: 'NAO-EXISTE' }))).toMatch(/not found in this chat/)
     expect(errorOf(await call(t.client, 'delete_message', { chat: ALICE, message_id: 'X3' }))).toMatch(/deleted/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses a group that is not on the allowlist, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, GROUP, 'X9', 'mensagem do grupo', { fromMe: true })
+    expect(errorOf(await call(t.client, 'delete_message', { chat: OTHER_GROUP, message_id: 'X9' }))).toMatch(/SEND_ALLOWLIST/)
     expect(t.sock.sendCalls).toEqual([])
   })
 
@@ -327,5 +357,20 @@ describe('get_messages and search_messages show the reply target and the reactio
     expect(raw).not.toContain('SYNTH-PATH')
     expect(raw).not.toContain(Buffer.alloc(32, 9).toString('base64'))
     expect(raw).not.toMatch(/mediaKey|directPath|"url"/)
+  })
+})
+
+describe('the log keeps no message text', () => {
+  it('reacts, edits and deletes without writing the text to the log', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'S1', 'texto-alheio-789')
+    seedText(t.store, ALICE_PN, 'S2', 'texto-proprio-123', { fromMe: true })
+    expect((await call(t.client, 'react', { chat: ALICE, message_id: 'S1', emoji: '👍' })).isError).toBe(false)
+    expect((await call(t.client, 'edit_message', { chat: ALICE, message_id: 'S2', text: 'texto-novo-456' })).isError).toBe(false)
+    expect((await call(t.client, 'delete_message', { chat: ALICE, message_id: 'S2' })).isError).toBe(false)
+    expect(t.sock.sendCalls).toHaveLength(3)
+    expect(t.lines.length).toBeGreaterThan(0)
+    const log = t.lines.join('\n')
+    for (const secret of ['texto-alheio-789', 'texto-proprio-123', 'texto-novo-456']) expect(log).not.toContain(secret)
   })
 })
