@@ -763,3 +763,150 @@ describe('update_group_participants', () => {
     expect(t.store.sendsSince(0)).toBe(0)
   })
 })
+
+describe('send_poll', () => {
+  it('sends the question and the options as one poll, and spends one quota slot', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_poll', { to: ALICE, question: 'Almoço?', options: ['Sim', 'Não'], multiple: false })
+    expect(r).toMatchObject({ isError: false, data: { sent: true, to: ALICE_PN } })
+    expect(t.sock.sendCalls).toHaveLength(1)
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: ALICE_PN, content: { poll: { name: 'Almoço?', values: ['Sim', 'Não'], selectableCount: 1 } } })
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('lets the reader choose several options when multiple is true, and sends to one exact group jid', async () => {
+    const t = await setup()
+    await call(t.client, 'send_poll', { to: GROUP, question: 'Quais?', options: ['A', 'B', 'C'], multiple: true })
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: GROUP, content: { poll: { selectableCount: 0 } } })
+  })
+
+  it('refuses while ALLOW_SEND is off, and for a target off the allowlist, before anything reaches the socket', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_poll', { to: STRANGER, question: 'Oi?', options: ['Sim', 'Não'], multiple: false })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    expect((await call(locked.client, 'send_poll', { to: ALICE, question: 'Oi?', options: ['Sim', 'Não'], multiple: false })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(locked.sock.sendCalls).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a blank or too long question, 1 or 13 options, an option over 100 characters, a blank option, and repeated options', async () => {
+    const t = await setup()
+    const poll = (args: Record<string, unknown>) => call(t.client, 'send_poll', { to: ALICE, question: 'Oi?', options: ['Sim', 'Não'], multiple: false, ...args })
+    expect((await poll({ question: '   ' })).data.error).toMatch(/question is empty/)
+    expect((await poll({ question: 'x'.repeat(256) })).data.error).toMatch(/Too big.* at question/)
+    expect((await poll({ options: ['Sim'] })).data.error).toMatch(/Too small.* at options/)
+    expect((await poll({ options: Array.from({ length: 13 }, (_, i) => `opção ${i}`) })).data.error).toMatch(/Too big.* at options/)
+    expect((await poll({ options: ['Sim', 'x'.repeat(101)] })).data.error).toMatch(/Too big.* at options/)
+    expect((await poll({ options: ['Sim', ' '] })).data.error).toMatch(/option 2 is empty/)
+    expect((await poll({ options: ['Sim', 'Sim '] })).data.error).toMatch(/must be different/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+})
+
+describe('send_location', () => {
+  const SAO_PAULO = { latitude: -23.5505, longitude: -46.6333 }
+
+  it('sends the coordinates with the name and the address, and spends one quota slot', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_location', { to: ALICE, ...SAO_PAULO, name: 'Casa', address: 'Rua A, 1' })
+    expect(r).toMatchObject({ isError: false, data: { sent: true, to: ALICE_PN } })
+    expect(t.sock.sendCalls[0]).toMatchObject({
+      jid: ALICE_PN,
+      content: { location: { degreesLatitude: -23.5505, degreesLongitude: -46.6333, name: 'Casa', address: 'Rua A, 1' } },
+    })
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('sends the coordinates alone when no name or address is given, to one exact group jid', async () => {
+    const t = await setup()
+    await call(t.client, 'send_location', { to: GROUP, ...SAO_PAULO })
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: GROUP })
+    expect(t.sock.sendCalls[0]!.content).toEqual({ location: { degreesLatitude: -23.5505, degreesLongitude: -46.6333 } })
+  })
+
+  it('accepts the limits of both ranges', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_location', { to: ALICE, latitude: 90, longitude: -180 })).isError).toBe(false)
+    expect((await call(t.client, 'send_location', { to: ALICE, latitude: -90, longitude: 180 })).isError).toBe(false)
+    expect(t.sock.sendCalls).toHaveLength(2)
+  })
+
+  it('refuses a latitude or a longitude outside its range, and sends nothing', async () => {
+    const t = await setup()
+    const at = (args: Record<string, unknown>) => call(t.client, 'send_location', { to: ALICE, ...SAO_PAULO, ...args })
+    expect((await at({ latitude: 90.5 })).data.error).toMatch(/Too big.* at latitude/)
+    expect((await at({ latitude: -91 })).data.error).toMatch(/Too small.* at latitude/)
+    expect((await at({ longitude: 180.5 })).data.error).toMatch(/Too big.* at longitude/)
+    expect((await at({ longitude: -181 })).data.error).toMatch(/Too small.* at longitude/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a name over 100 characters, or an address over 200', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_location', { to: ALICE, ...SAO_PAULO, name: 'x'.repeat(101) })).data.error).toMatch(/Too big.* at name/)
+    expect((await call(t.client, 'send_location', { to: ALICE, ...SAO_PAULO, address: 'x'.repeat(201) })).data.error).toMatch(/Too big.* at address/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+  })
+
+  it('refuses while ALLOW_SEND is off, and for a target off the allowlist', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_location', { to: STRANGER, ...SAO_PAULO })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    expect((await call(locked.client, 'send_location', { to: ALICE, ...SAO_PAULO })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(locked.sock.sendCalls).toHaveLength(0)
+  })
+})
+
+describe('send_contact', () => {
+  it('sends one vCard 3.0 with the display name and the phone number, and spends one quota slot', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'send_contact', { to: ALICE, name: 'Ana', phone: ALICE })
+    expect(r).toMatchObject({ isError: false, data: { sent: true, to: ALICE_PN } })
+    expect(t.sock.sendCalls[0]!.content).toEqual({
+      contacts: { displayName: 'Ana', contacts: [{ vcard: 'BEGIN:VCARD\nVERSION:3.0\nFN:Ana\nTEL;type=CELL;waid=5500000000002:+5500000000002\nEND:VCARD' }] },
+    })
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('escapes ; , backslash and line breaks in the name, so that the name cannot add a line to the card', async () => {
+    const t = await setup()
+    await call(t.client, 'send_contact', { to: ALICE, name: 'Ana; Silva, Jr\\ \nTEL:999', phone: ALICE })
+    const content = t.sock.sendCalls[0]!.content as unknown as { contacts: { contacts: { vcard: string }[] } }
+    expect(content.contacts.contacts[0]!.vcard.split('\n')).toEqual([
+      'BEGIN:VCARD',
+      'VERSION:3.0',
+      'FN:Ana\\; Silva\\, Jr\\\\ \\nTEL:999',
+      'TEL;type=CELL;waid=5500000000002:+5500000000002',
+      'END:VCARD',
+    ])
+  })
+
+  it('refuses a phone that is not one phone number with country code, and sends nothing', async () => {
+    const t = await setup()
+    const withPhone = (phone: string) => call(t.client, 'send_contact', { to: ALICE, name: 'Ana', phone })
+    expect((await withPhone(GROUP)).data.error).toMatch(/phone must be one phone number with country code/)
+    expect((await withPhone('900000000000002@lid')).data.error).toMatch(/phone must be one phone number with country code/)
+    expect((await withPhone('Ana')).data.error).toMatch(/phone must be one phone number with country code/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+  })
+
+  it('refuses a blank name, and a name over 100 characters', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_contact', { to: ALICE, name: '   ', phone: ALICE })).data.error).toMatch(/name is empty/)
+    expect((await call(t.client, 'send_contact', { to: ALICE, name: 'x'.repeat(101), phone: ALICE })).data.error).toMatch(/Too big.* at name/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+  })
+
+  it('refuses while ALLOW_SEND is off, and for a target off the allowlist', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'send_contact', { to: STRANGER, name: 'Ana', phone: ALICE })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    expect((await call(locked.client, 'send_contact', { to: ALICE, name: 'Ana', phone: ALICE })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(locked.sock.sendCalls).toHaveLength(0)
+  })
+})
