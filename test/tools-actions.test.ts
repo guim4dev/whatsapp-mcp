@@ -1,0 +1,266 @@
+import path from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Store } from '../src/db.js'
+import { createMcpServer } from '../src/mcp/tools.js'
+import { AntiBanGuard } from '../src/wa/antiban.js'
+import { WhatsAppConnection } from '../src/wa/connection.js'
+import { Ingestor } from '../src/wa/ingest.js'
+import { SendGuard } from '../src/wa/send.js'
+import { ALICE_LID, ALICE_PN, BOB_PN, FakeSocket, GROUP, captureLogger, fakeAuth, memStore, msg, seedConfirmedSession, tmpDir } from './fakes.js'
+
+// Synthetic numbers only (see test/fakes.ts).
+const T0 = 1_700_000_000_000
+const NOW_S = Math.floor(T0 / 1000)
+const ALICE = '5500000000002'
+const BOB = '5500000000003'
+const STRANGER = '5500000000099'
+
+const flush = () => new Promise((r) => setImmediate(r))
+const cleanups: (() => Promise<void>)[] = []
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(T0)
+})
+
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!()
+  vi.useRealTimers()
+})
+
+type SetupOpts = { allowSend?: boolean; perDay?: number }
+
+/** An open, confirmed link behind the real MCP tools, over an in-memory transport. Same harness as test/tools-media.test.ts. */
+async function setup(opts: SetupOpts = {}) {
+  const dir = tmpDir()
+  const authDir = path.join(dir, 'auth')
+  seedConfirmedSession(authDir)
+  const store = memStore()
+  const { log } = captureLogger()
+  const sockets: FakeSocket[] = []
+  const conn = new WhatsAppConnection({
+    authDir,
+    store,
+    log,
+    ownsVolume: () => true,
+    loadAuth: fakeAuth(false),
+    createSocket: (auth) => {
+      const s = new FakeSocket()
+      s.creds = auth.creds
+      s.keys = auth.keys
+      sockets.push(s)
+      return s
+    },
+  })
+  await conn.start()
+  sockets[0]!.open()
+  for (let i = 0; i < 10 && conn.state !== 'open'; i++) await flush()
+  if (conn.state !== 'open') throw new Error(`expected an open link, got ${conn.state}`)
+  const antiban = new AntiBanGuard({ statePath: path.join(dir, 'antiban.json'), isOwner: () => true, log })
+  const guard = new SendGuard(store, {
+    allowSend: opts.allowSend ?? true,
+    allowlist: [ALICE_PN, BOB_PN, GROUP],
+    perMinute: 50,
+    perHour: 500,
+    perDay: opts.perDay ?? 500,
+  })
+  const server = createMcpServer({ store, conn, guard, antiban, timeZone: 'America/Sao_Paulo', sleep: async () => {} })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  const client = new Client({ name: 'test', version: '1.0.0' })
+  await client.connect(clientTransport)
+  cleanups.push(async () => {
+    await client.close()
+    conn.stop()
+  })
+  return { store, conn, client, sock: sockets[0]! }
+}
+
+/** Calls a tool. A schema refusal from the SDK is plain text, not JSON: it comes back as { error }. */
+async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
+  const r = (await client.callTool({ name, arguments: args })) as { content: { type: string; text?: string }[]; isError?: boolean }
+  const text = r.content[0]?.text ?? ''
+  let data: Record<string, any>
+  try {
+    data = JSON.parse(text)
+  } catch {
+    data = { error: text }
+  }
+  return { isError: !!r.isError, data, content: r.content }
+}
+
+const errorOf = (r: { data: Record<string, any> }) => String(r.data.error ?? '')
+
+/** Stores one text message the way the ingest does. */
+function seedText(store: Store, chat: string, id: string, text: string, opts: { fromMe?: boolean; ts?: number; participant?: string } = {}) {
+  new Ingestor(store).onMessages([msg(chat, id, text, opts.ts ?? NOW_S, { fromMe: opts.fromMe, participant: opts.participant })])
+}
+
+/** Stores one own image message (not text). */
+function seedOwnImage(store: Store, chat: string, id: string) {
+  new Ingestor(store).onMessages([{ key: { remoteJid: chat, id, fromMe: true }, message: { imageMessage: { mimetype: 'image/png' } }, messageTimestamp: NOW_S }])
+}
+
+describe('react sends one reaction, with the key read from the database', () => {
+  it('reacts with the emoji, and takes the key from the database even when the agent sends another one', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'M1', 'oi')
+    const r = await call(t.client, 'react', { chat: ALICE, message_id: 'M1', emoji: '👍', fromMe: true, remoteJid: STRANGER })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(r.data).toMatchObject({ reacted: true, to: ALICE_PN, message_id: 'M1' })
+    expect(t.sock.sendCalls).toHaveLength(1)
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: ALICE_PN, content: { react: { text: '👍', key: { remoteJid: ALICE_PN, id: 'M1', fromMe: false } } } })
+  })
+
+  it('an empty emoji removes the reaction', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'M1', 'oi')
+    expect((await call(t.client, 'react', { chat: ALICE, message_id: 'M1', emoji: '' })).isError).toBe(false)
+    expect(t.sock.sendCalls[0]!.content).toMatchObject({ react: { text: '' } })
+  })
+
+  it('refuses text that is not exactly one emoji, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'M1', 'oi')
+    for (const emoji of ['ab', '👍👍']) {
+      expect(errorOf(await call(t.client, 'react', { chat: ALICE, message_id: 'M1', emoji })), emoji).toMatch(/one emoji/)
+    }
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('in a group, the key names the member who wrote the message', async () => {
+    const t = await setup()
+    seedText(t.store, GROUP, 'G1', 'bom dia', { participant: ALICE_PN })
+    expect((await call(t.client, 'react', { chat: GROUP, message_id: 'G1', emoji: '❤️' })).isError).toBe(false)
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: GROUP, content: { react: { key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: ALICE_PN } } } })
+  })
+
+  it('finds a message stored under the LID of the chat, and sends to the phone-number chat', async () => {
+    const t = await setup()
+    t.store.setLidMapping(ALICE_LID, ALICE_PN)
+    seedText(t.store, ALICE_LID, 'L1', 'oi pelo LID')
+    expect(t.store.getMessage([ALICE_LID], 'L1')?.chat_jid).toBe(ALICE_LID)
+    expect((await call(t.client, 'react', { chat: ALICE, message_id: 'L1', emoji: '👍' })).isError).toBe(false)
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: ALICE_PN, content: { react: { key: { remoteJid: ALICE_LID, id: 'L1' } } } })
+  })
+
+  it('refuses a message id that exists only in another chat', async () => {
+    const t = await setup()
+    seedText(t.store, BOB_PN, 'B1', 'oi do bob')
+    expect(errorOf(await call(t.client, 'react', { chat: ALICE, message_id: 'B1', emoji: '👍' }))).toMatch(/not found in this chat/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses a deleted message', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'D1', 'apagada')
+    t.store.markDeleted(ALICE_PN, 'D1')
+    expect(errorOf(await call(t.client, 'react', { chat: ALICE, message_id: 'D1', emoji: '👍' }))).toMatch(/deleted/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses while sending is off, a number off the allowlist, a name and a LID, and sends nothing', async () => {
+    const locked = await setup({ allowSend: false })
+    seedText(locked.store, ALICE_PN, 'M1', 'oi')
+    expect(errorOf(await call(locked.client, 'react', { chat: ALICE, message_id: 'M1', emoji: '👍' }))).toMatch(/disabled/)
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'M1', 'oi')
+    expect(errorOf(await call(t.client, 'react', { chat: STRANGER, message_id: 'M1', emoji: '👍' }))).toMatch(/SEND_ALLOWLIST/)
+    expect(errorOf(await call(t.client, 'react', { chat: 'Alice', message_id: 'M1', emoji: '👍' }))).toMatch(/names are not accepted/)
+    expect(errorOf(await call(t.client, 'react', { chat: ALICE_LID, message_id: 'M1', emoji: '👍' }))).toMatch(/names are not accepted/)
+    expect(locked.sock.sendCalls).toEqual([])
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('spends the same send quota as send_message', async () => {
+    const t = await setup({ perDay: 1 })
+    seedText(t.store, ALICE_PN, 'M1', 'oi')
+    expect((await call(t.client, 'react', { chat: ALICE, message_id: 'M1', emoji: '👍' })).isError).toBe(false)
+    expect(errorOf(await call(t.client, 'send_message', { to: ALICE, text: 'oi' }))).toMatch(/at most 1 per day/)
+  })
+})
+
+describe('edit_message changes only your own text, up to 15 minutes after sending', () => {
+  it('edits an own text message, with the key read from the database', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'E1', 'versão um', { fromMe: true, ts: NOW_S - 60 })
+    const r = await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E1', text: 'versão dois' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(r.data).toMatchObject({ edited: true, to: ALICE_PN, message_id: 'E1' })
+    expect(t.sock.sendCalls[0]!.content).toEqual({ text: 'versão dois', edit: { remoteJid: ALICE_PN, id: 'E1', fromMe: true } })
+  })
+
+  it('refuses a message of another person, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'E2', 'oi')
+    expect(errorOf(await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E2', text: 'troca' }))).toMatch(/only your own messages/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses a message older than 15 minutes, and accepts one exactly 15 minutes old', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'E3', 'velho', { fromMe: true, ts: NOW_S - 901 })
+    expect(errorOf(await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E3', text: 'troca' }))).toMatch(/15 minutes/)
+    seedText(t.store, ALICE_PN, 'E4', 'no limite', { fromMe: true, ts: NOW_S - 900 })
+    expect((await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E4', text: 'troca' })).isError).toBe(false)
+    expect(t.sock.sendCalls).toHaveLength(1)
+  })
+
+  it('refuses a message that is not text', async () => {
+    const t = await setup()
+    seedOwnImage(t.store, ALICE_PN, 'E5')
+    expect(errorOf(await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E5', text: 'troca' }))).toMatch(/only text messages/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses an empty new text and a text above the limit', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'E6', 'oi', { fromMe: true })
+    expect(errorOf(await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E6', text: '   ' }))).toMatch(/empty/)
+    expect(errorOf(await call(t.client, 'edit_message', { chat: ALICE, message_id: 'E6', text: 'x'.repeat(4097) }))).toMatch(/longer than 4096/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses while sending is off, and sends nothing', async () => {
+    const locked = await setup({ allowSend: false })
+    seedText(locked.store, ALICE_PN, 'E7', 'oi', { fromMe: true })
+    expect(errorOf(await call(locked.client, 'edit_message', { chat: ALICE, message_id: 'E7', text: 'troca' }))).toMatch(/disabled/)
+    expect(locked.sock.sendCalls).toEqual([])
+  })
+})
+
+describe('delete_message removes only your own message, for everyone', () => {
+  it('deletes an own message, with the key read from the database', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'X1', 'apague-me', { fromMe: true })
+    const r = await call(t.client, 'delete_message', { chat: ALICE, message_id: 'X1' })
+    expect(r.isError, errorOf(r)).toBe(false)
+    expect(r.data).toMatchObject({ deleted: true, to: ALICE_PN, message_id: 'X1' })
+    expect(t.sock.sendCalls[0]!.content).toEqual({ delete: { remoteJid: ALICE_PN, id: 'X1', fromMe: true } })
+  })
+
+  it('refuses a message of another person, and sends nothing', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'X2', 'oi')
+    expect(errorOf(await call(t.client, 'delete_message', { chat: ALICE, message_id: 'X2' }))).toMatch(/only your own messages/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses an unknown message and an already deleted one', async () => {
+    const t = await setup()
+    seedText(t.store, ALICE_PN, 'X3', 'ja foi', { fromMe: true })
+    t.store.markDeleted(ALICE_PN, 'X3')
+    expect(errorOf(await call(t.client, 'delete_message', { chat: ALICE, message_id: 'NAO-EXISTE' }))).toMatch(/not found in this chat/)
+    expect(errorOf(await call(t.client, 'delete_message', { chat: ALICE, message_id: 'X3' }))).toMatch(/deleted/)
+    expect(t.sock.sendCalls).toEqual([])
+  })
+
+  it('refuses while sending is off, and sends nothing', async () => {
+    const locked = await setup({ allowSend: false })
+    seedText(locked.store, ALICE_PN, 'X4', 'oi', { fromMe: true })
+    expect(errorOf(await call(locked.client, 'delete_message', { chat: ALICE, message_id: 'X4' }))).toMatch(/disabled/)
+    expect(locked.sock.sendCalls).toEqual([])
+  })
+})

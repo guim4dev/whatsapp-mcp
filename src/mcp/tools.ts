@@ -39,6 +39,9 @@ export const TOOL_NAMES = [
   'send_image',
   'get_media',
   'send_media',
+  'react',
+  'edit_message',
+  'delete_message',
 ] as const
 
 export function createMcpServer(ctx: ToolContext): McpServer {
