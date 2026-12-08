@@ -228,6 +228,16 @@ describe('media raw and quoted id', () => {
     expect(s.counts().messages).toBe(1)
   })
 
+  it('a re-delivery of a revoked media message does not bring back media_json', () => {
+    const s = memStore()
+    const ing = new Ingestor(s)
+    const image = { key: { remoteJid: ALICE_PN, id: 'I5', fromMe: false }, message: { imageMessage: { mimetype: 'image/jpeg', fileLength: 9 } }, messageTimestamp: T }
+    ing.onMessages([image])
+    ing.onMessages([{ key: { remoteJid: ALICE_PN, id: 'P3', fromMe: false }, message: { protocolMessage: { type: 0, key: { id: 'I5' } } }, messageTimestamp: T + 5 }])
+    ing.onMessages([image])
+    expect(s.getMessage([ALICE_PN], 'I5')).toMatchObject({ deleted: 1, media_json: null })
+  })
+
   it('an upsert without raw keeps the stored raw', () => {
     const s = memStore()
     new Ingestor(s).onMessages([
@@ -340,5 +350,26 @@ describe('reactions', () => {
     new Ingestor(s).onMessages([reactionUpsert(ALICE_LID, 'R1', 'L1', '👏')])
     expect(s.getReactions(s.aliases(ALICE_PN), ['L1'])).toEqual([{ msg_id: 'L1', sender: ALICE_LID, emoji: '👏' }])
     expect(s.getReactions([ALICE_PN], ['L1'])).toEqual([])
+  })
+
+  it('retention deletes reactions older than the cut', () => {
+    const s = memStore()
+    const ing = new Ingestor(s)
+    ing.onMessages([msg(ALICE_PN, 'old', 'velha', 100), msg(ALICE_PN, 'new', 'nova', 1000)])
+    ing.onMessages([reactionUpsert(ALICE_PN, 'R1', 'old', '👍', { ts: 100 }), reactionUpsert(ALICE_PN, 'R2', 'new', '❤️', { ts: 1000 })])
+    expect(s.pruneOlderThan(500)).toBe(1)
+    expect(s.getReactions([ALICE_PN], ['old'])).toEqual([])
+    expect(s.getReactions([ALICE_PN], ['new'])).toEqual([{ msg_id: 'new', sender: ALICE_PN, emoji: '❤️' }])
+  })
+
+  it('retention rolls back the message delete when the reaction delete fails', () => {
+    const s = memStore()
+    const ing = new Ingestor(s)
+    ing.onMessages([msg(ALICE_PN, 'old', 'velha', 100)])
+    ing.onMessages([reactionUpsert(ALICE_PN, 'R1', 'old', '👍', { ts: 100 })])
+    s.db.exec("CREATE TRIGGER block_reaction_prune BEFORE DELETE ON reactions BEGIN SELECT RAISE(ABORT, 'blocked'); END;")
+    expect(() => s.pruneOlderThan(500)).toThrow()
+    expect(s.counts().messages).toBe(1)
+    expect(s.getReactions([ALICE_PN], ['old'])).toHaveLength(1)
   })
 })
