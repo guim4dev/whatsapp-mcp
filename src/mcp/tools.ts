@@ -7,7 +7,7 @@ import type { SocketLike } from '../wa/connection.js'
 import { normalizeJid } from '../wa/ingest.js'
 import { readOutboxImage } from '../wa/outbox.js'
 import { MAX_CAPTION, isGroupJid } from '../wa/send.js'
-import { registerAccountTools } from './tools-account.js'
+import { ACCOUNT_TOOL_NAMES, registerAccountTools } from './tools-account.js'
 import { registerActionTools } from './tools-actions.js'
 import { registerMediaTools } from './tools-media.js'
 import {
@@ -38,6 +38,7 @@ export const TOOL_NAMES = [
   'get_group',
   'send_message',
   'send_image',
+  ...ACCOUNT_TOOL_NAMES,
 ] as const
 
 export function createMcpServer(ctx: ToolContext): McpServer {

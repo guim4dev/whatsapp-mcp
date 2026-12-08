@@ -6,6 +6,7 @@ import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { csrfToken } from '../src/http/auth.js'
+import { TOOL_NAMES } from '../src/mcp/tools.js'
 import { LINK_TOKEN, MCP_TOKEN, tmpDir } from './fakes.js'
 
 /**
@@ -168,7 +169,7 @@ describe('built server as a process', () => {
     const auth = { ...J, ...viaProxy({ authorization: `Bearer ${MCP_TOKEN}` }) }
     expect((await req('POST', '/mcp', auth, `{"broken": "${CANARY}`)).status).toBe(400)
     const list = await req('POST', '/mcp', auth, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }))
-    expect(JSON.parse(list.text).result.tools).toHaveLength(9)
+    expect(JSON.parse(list.text).result.tools).toHaveLength(TOOL_NAMES.length)
     for (const [name, args] of [
       ['get_messages', { chat: `${CANARY} ${CANARY_NUM}` }],
       ['search_messages', { query: CANARY }],

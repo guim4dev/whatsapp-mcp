@@ -1,10 +1,33 @@
-import { describe, expect, it } from 'vitest'
+import path from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Store } from '../src/db.js'
+import { ACCOUNT_TOOL_NAMES } from '../src/mcp/tools-account.js'
+import { TOOL_NAMES, createMcpServer } from '../src/mcp/tools.js'
+import { ToolError, assertSafeContent, assertStoredMediaLocation, readLimiter, writeGuarded, type ToolContext } from '../src/mcp/tools-common.js'
+import { WhatsAppConnection } from '../src/wa/connection.js'
 import { SendBlocked, SendGuard } from '../src/wa/send.js'
-import { ToolError, assertSafeContent, assertStoredMediaLocation, writeGuarded, type ToolContext } from '../src/mcp/tools-common.js'
-import { ALICE_PN, FakeSocket, GROUP, OWNER_LID, OWNER_PN, STRANGER_PN, memStore } from './fakes.js'
+import { ALICE_PN, BOB_PN, FakeSocket, GROUP, OWNER_LID, OWNER_PN, STRANGER_PN, captureLogger, fakeAuth, memStore, seedConfirmedSession, tmpDir } from './fakes.js'
 
-// Bare number, as a client sends it: canonicalises to ALICE_PN.
+// Bare numbers, as a client sends them: they canonicalise to the *_PN jids above.
 const ALICE = '5500000000002'
+const BOB = '5500000000003'
+const STRANGER = '5500000000099'
+/** Epoch seconds of the stored history below. */
+const BASE = 1_700_000_000
+const flush = () => new Promise((r) => setImmediate(r))
+const cleanups: (() => Promise<void>)[] = []
+
+beforeEach(() => {
+  // The read budget is process-wide: the tests of get_profile control it themselves.
+  vi.spyOn(readLimiter, 'take').mockImplementation(() => {})
+})
+
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!()
+  vi.restoreAllMocks()
+})
 
 /** Download fields of a stored media message, as the ingest keeps them (media_raw). */
 const MEDIA = {
@@ -139,5 +162,336 @@ describe('writeGuarded with a send call instead of content', () => {
     // Built on purpose without content or send: the types refuse it, the runtime must refuse it too.
     await expect(writeGuarded(ctx, { target: ALICE_PN, kind: 'presence' } as never)).rejects.toThrow(ToolError)
     await expect(writeGuarded(ctx, { target: ALICE_PN, kind: 'text', content: { text: 'oi' } }, async () => undefined)).rejects.toThrow(ToolError)
+  })
+})
+
+type SetupOpts = { allowSend?: boolean; allowGroupAdmin?: boolean }
+
+/**
+ * An open, confirmed link behind the real MCP tools, over an in-memory transport. The socket is the fake.
+ * Antiban is off: its pacing and warm-up have their own tests in antiban-tools.test.ts.
+ */
+async function setup(opts: SetupOpts = {}) {
+  const dir = tmpDir()
+  const authDir = path.join(dir, 'auth')
+  seedConfirmedSession(authDir)
+  const store = memStore()
+  const { log } = captureLogger()
+  const sockets: FakeSocket[] = []
+  const conn = new WhatsAppConnection({
+    authDir,
+    store,
+    log,
+    ownsVolume: () => true,
+    loadAuth: fakeAuth(false),
+    createSocket: (auth) => {
+      const s = new FakeSocket()
+      s.creds = auth.creds
+      s.keys = auth.keys
+      sockets.push(s)
+      return s
+    },
+  })
+  await conn.start()
+  sockets[0]!.open()
+  for (let i = 0; i < 10 && conn.state !== 'open'; i++) await flush()
+  if (conn.state !== 'open') throw new Error(`expected an open link, got ${conn.state}`)
+  seedHistory(store)
+  const guard = new SendGuard(store, { allowSend: opts.allowSend ?? true, allowlist: [ALICE_PN, BOB_PN, GROUP], perMinute: 500, perHour: 5000, perDay: 5000 })
+  const server = createMcpServer({ store, conn, guard, timeZone: 'America/Sao_Paulo', sleep: async () => {}, allowGroupAdmin: opts.allowGroupAdmin ?? false })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  const client = new Client({ name: 'test', version: '1.0.0' })
+  await client.connect(clientTransport)
+  cleanups.push(async () => {
+    await client.close()
+    conn.stop()
+  })
+  return { store, conn, client, sock: sockets[0]!, guard }
+}
+
+/** A tool call as the client sees it: a refusal from the tool and a rejected input both come back as isError. */
+async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
+  try {
+    const r = (await client.callTool({ name, arguments: args })) as { content: { text: string }[]; isError?: boolean }
+    return { isError: !!r.isError, data: JSON.parse(r.content[0]!.text) as Record<string, any> }
+  } catch (err) {
+    return { isError: true, data: { error: (err as Error).message } as Record<string, any> }
+  }
+}
+
+/**
+ * The stored history. ALICE's chat: received text, media with and without download data, a location,
+ * a deleted text, and one sent message as the newest row. One group with a received and a sent message.
+ */
+function seedHistory(store: Store): void {
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'A1', fromMe: false, sender: ALICE_PN, ts: BASE + 1, type: 'text', text: 'oi' })
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'IMG1', fromMe: false, sender: ALICE_PN, ts: BASE + 2, type: 'image', text: 'legenda', media: { mimetype: 'image/jpeg', size: 1234 }, mediaRaw: { kind: 'imageMessage', ...MEDIA } })
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'IMG0', fromMe: false, sender: ALICE_PN, ts: BASE + 3, type: 'image', text: null, media: { mimetype: 'image/jpeg', size: 1234 } })
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'IMGBAD', fromMe: false, sender: ALICE_PN, ts: BASE + 4, type: 'image', text: null, media: { mimetype: 'image/jpeg', size: 1234 }, mediaRaw: { kind: 'imageMessage', ...MEDIA, url: 'http://10.0.0.1/x' } })
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'LOC1', fromMe: false, sender: ALICE_PN, ts: BASE + 5, type: 'location', text: 'Casa' })
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'DEL1', fromMe: false, sender: ALICE_PN, ts: BASE + 6, type: 'text', text: 'apagada' })
+  store.markDeleted(ALICE_PN, 'DEL1')
+  store.upsertMessage({ chatJid: ALICE_PN, id: 'A2', fromMe: true, sender: null, ts: BASE + 7, type: 'text', text: 'tudo bem' })
+  store.upsertMessage({ chatJid: GROUP, id: 'G1', fromMe: false, sender: ALICE_PN, ts: BASE + 8, type: 'text', text: 'bom dia' })
+  store.upsertMessage({ chatJid: GROUP, id: 'G2', fromMe: true, sender: null, ts: BASE + 9, type: 'text', text: 'opa' })
+}
+
+/** Replaces one socket method of the fake. Undefined removes it, as a socket build without that call would. */
+function stub(sock: FakeSocket, name: string, impl: unknown): void {
+  const bag = sock as unknown as Record<string, unknown>
+  bag[name] = impl
+}
+
+/** The optional calls the fake recorded for one method, in order. */
+function callsOf(sock: FakeSocket, method: string) {
+  return sock.optionalCalls.filter((c) => c.method === method)
+}
+
+/** The keys that the last readMessages call received. */
+function readKeys(sock: FakeSocket): { id: string; remoteJid: string; fromMe: boolean; participant?: string }[] {
+  const c = callsOf(sock, 'readMessages').at(-1)
+  return (c?.args[0] ?? []) as { id: string; remoteJid: string; fromMe: boolean; participant?: string }[]
+}
+
+/** The patch and the jid of the last chatModify call. */
+function lastChatModify(sock: FakeSocket): { mod: Record<string, any>; jid: string } | undefined {
+  const c = callsOf(sock, 'chatModify').at(-1)
+  return c ? { mod: c.args[0] as Record<string, any>, jid: c.args[1] as string } : undefined
+}
+
+describe('registration', () => {
+  it('registers every account tool, and TOOL_NAMES lists it', async () => {
+    const t = await setup()
+    const names = (await t.client.listTools()).tools.map((x) => x.name)
+    for (const name of ACCOUNT_TOOL_NAMES) {
+      expect(names, name).toContain(name)
+      expect(TOOL_NAMES as readonly string[], name).toContain(name)
+    }
+  })
+})
+
+describe('forward_message', () => {
+  it('forwards a stored text under its original key', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'A1', to: BOB })
+    expect(r.isError).toBe(false)
+    expect(r.data).toMatchObject({ sent: true, to: BOB_PN })
+    expect(t.sock.sendCalls).toHaveLength(1)
+    expect(t.sock.sendCalls[0]).toMatchObject({ jid: BOB_PN, content: { forward: { key: { remoteJid: ALICE_PN, id: 'A1', fromMe: false }, message: { conversation: 'oi' } } } })
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('forwards stored media with its download fields and its caption', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'IMG1', to: BOB })
+    expect(r.isError).toBe(false)
+    expect(t.sock.sendCalls[0]!.content).toEqual({ forward: { key: { remoteJid: ALICE_PN, id: 'IMG1', fromMe: false }, message: { imageMessage: { ...MEDIA, caption: 'legenda' } } } })
+  })
+
+  it('forwards a group message under the group key, with its sender as participant', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'forward_message', { from_chat: GROUP, message_id: 'G1', to: BOB })
+    expect(r.isError).toBe(false)
+    expect(t.sock.sendCalls[0]!.content).toEqual({ forward: { key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: ALICE_PN }, message: { conversation: 'bom dia' } } })
+  })
+
+  it('refuses media stored before media_raw existed, and sends nothing', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'IMG0', to: BOB })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/stored before media_raw existed/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses stored media whose url is not on a WhatsApp media server, and sends nothing', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'IMGBAD', to: BOB })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/not on a WhatsApp media server/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a deleted message, a location, and an id that is not stored', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'DEL1', to: BOB })).data.error).toMatch(/deleted/)
+    expect((await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'LOC1', to: BOB })).data.error).toMatch(/only text and media/)
+    expect((await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'NOPE', to: BOB })).data.error).toMatch(/not found/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+  })
+
+  it('refuses a target that is not on the allowlist, and spends no quota', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'A1', to: STRANGER })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/SEND_ALLOWLIST/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a group that is not listed, and a name as the target', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'A1', to: '120363000000000099@g.us' })).data.error).toMatch(/SEND_ALLOWLIST/)
+    expect((await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'A1', to: 'Bob' })).data.error).toMatch(/LIDs and names are not accepted/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+  })
+
+  it('refuses while ALLOW_SEND is off, before anything reaches the socket', async () => {
+    const t = await setup({ allowSend: false })
+    const r = await call(t.client, 'forward_message', { from_chat: ALICE, message_id: 'A1', to: BOB })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/ALLOW_SEND=false/)
+    expect(t.sock.sendCalls).toHaveLength(0)
+  })
+})
+
+describe('mark_read', () => {
+  it('marks the last received messages of the chat by default, oldest first', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'mark_read', { chat: ALICE })
+    expect(r).toMatchObject({ isError: false, data: { sent: true, chat: ALICE_PN, marked: 6 } })
+    expect(readKeys(t.sock).map((k) => k.id)).toEqual(['A1', 'IMG1', 'IMG0', 'IMGBAD', 'LOC1', 'DEL1'])
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('marks the listed messages, each with the key of its stored row', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'mark_read', { chat: ALICE, message_ids: ['A1', 'IMG1'] })
+    expect(r.isError).toBe(false)
+    expect(readKeys(t.sock)).toEqual([
+      { remoteJid: ALICE_PN, id: 'A1', fromMe: false },
+      { remoteJid: ALICE_PN, id: 'IMG1', fromMe: false },
+    ])
+  })
+
+  it('gives a group message its sender as participant', async () => {
+    const t = await setup()
+    await call(t.client, 'mark_read', { chat: GROUP, message_ids: ['G1'] })
+    expect(readKeys(t.sock)).toEqual([{ remoteJid: GROUP, id: 'G1', fromMe: false, participant: ALICE_PN }])
+  })
+
+  it('refuses an id that is not stored in that chat, and sends no receipt', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'mark_read', { chat: ALICE, message_ids: ['A1', 'NOPE'] })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/not stored in this chat/)
+    expect(callsOf(t.sock, 'readMessages')).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses more than 50 ids before anything reaches the socket', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'mark_read', { chat: ALICE, message_ids: Array.from({ length: 51 }, () => 'A1') })
+    expect(r.isError).toBe(true)
+    expect(callsOf(t.sock, 'readMessages')).toHaveLength(0)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a chat with no received message, and a chat that is not on the allowlist', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'mark_read', { chat: BOB })).data.error).toMatch(/no received message/)
+    expect((await call(t.client, 'mark_read', { chat: STRANGER })).data.error).toMatch(/SEND_ALLOWLIST/)
+    expect(callsOf(t.sock, 'readMessages')).toHaveLength(0)
+  })
+
+  it('refuses while ALLOW_SEND is off, before anything reaches the socket', async () => {
+    const t = await setup({ allowSend: false })
+    const r = await call(t.client, 'mark_read', { chat: ALICE })
+    expect(r.data.error).toMatch(/ALLOW_SEND=false/)
+    expect(callsOf(t.sock, 'readMessages')).toHaveLength(0)
+  })
+
+  it('refuses when this socket build has no readMessages, and spends no quota', async () => {
+    const t = await setup()
+    stub(t.sock, 'readMessages', undefined)
+    const r = await call(t.client, 'mark_read', { chat: ALICE, message_ids: ['A1'] })
+    expect(r.data.error).toMatch(/not supported by this socket/)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+})
+
+describe('mark_unread', () => {
+  it('marks the chat unread from its newest stored message', async () => {
+    const t = await setup()
+    const r = await call(t.client, 'mark_unread', { chat: ALICE })
+    expect(r).toMatchObject({ isError: false, data: { done: true, chat: ALICE_PN } })
+    expect(lastChatModify(t.sock)).toEqual({ mod: { markRead: false, lastMessages: [{ key: { remoteJid: ALICE_PN, id: 'A2', fromMe: true }, messageTimestamp: BASE + 7 }] }, jid: ALICE_PN })
+    expect(t.store.sendsSince(0)).toBe(1)
+  })
+
+  it('refuses a chat with no stored message, and calls nothing', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'mark_unread', { chat: BOB })).data.error).toMatch(/no stored message/)
+    expect(lastChatModify(t.sock)).toBeUndefined()
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses when this socket build has no chatModify', async () => {
+    const t = await setup()
+    stub(t.sock, 'chatModify', undefined)
+    expect((await call(t.client, 'mark_unread', { chat: ALICE })).data.error).toMatch(/not supported by this socket/)
+    expect(t.store.sendsSince(0)).toBe(0)
+  })
+
+  it('refuses a chat that is not on the allowlist, and every chat while ALLOW_SEND is off', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'mark_unread', { chat: STRANGER })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    expect((await call(locked.client, 'mark_unread', { chat: ALICE })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(lastChatModify(t.sock)).toBeUndefined()
+    expect(lastChatModify(locked.sock)).toBeUndefined()
+  })
+})
+
+describe('archive_chat, pin_chat and mute_chat', () => {
+  it('archives a chat with its newest message as the range, and unarchives it', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'archive_chat', { chat: ALICE, archive: true })).data).toMatchObject({ done: true, archived: true })
+    expect(lastChatModify(t.sock)!.mod).toEqual({ archive: true, lastMessages: [{ key: { remoteJid: ALICE_PN, id: 'A2', fromMe: true }, messageTimestamp: BASE + 7 }] })
+    await call(t.client, 'archive_chat', { chat: ALICE, archive: false })
+    expect(lastChatModify(t.sock)!.mod).toMatchObject({ archive: false })
+  })
+
+  it('refuses to archive a chat with no stored message', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'archive_chat', { chat: BOB, archive: true })).data.error).toMatch(/no stored message/)
+    expect(lastChatModify(t.sock)).toBeUndefined()
+  })
+
+  it('pins and unpins a group by its exact jid', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'pin_chat', { chat: GROUP, pin: true })).data).toMatchObject({ done: true, chat: GROUP, pinned: true })
+    expect(lastChatModify(t.sock)).toEqual({ mod: { pin: true }, jid: GROUP })
+    await call(t.client, 'pin_chat', { chat: GROUP, pin: false })
+    expect(lastChatModify(t.sock)!.mod).toEqual({ pin: false })
+  })
+
+  it('mutes for the given hours, and unmutes with 0', async () => {
+    const t = await setup()
+    const before = Date.now()
+    expect((await call(t.client, 'mute_chat', { chat: ALICE, hours: 8 })).isError).toBe(false)
+    const mute = lastChatModify(t.sock)!.mod.mute as number
+    expect(mute).toBeGreaterThanOrEqual(before + 8 * 3_600_000)
+    expect(mute).toBeLessThanOrEqual(Date.now() + 8 * 3_600_000)
+    await call(t.client, 'mute_chat', { chat: ALICE, hours: 0 })
+    expect(lastChatModify(t.sock)!.mod).toEqual({ mute: null })
+  })
+
+  it('refuses a mute outside 0 to 8760 hours, before any call', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'mute_chat', { chat: ALICE, hours: 8761 })).isError).toBe(true)
+    expect((await call(t.client, 'mute_chat', { chat: ALICE, hours: -1 })).isError).toBe(true)
+    expect(lastChatModify(t.sock)).toBeUndefined()
+  })
+
+  it('refuses a state change of a chat that is not listed, and of any chat while ALLOW_SEND is off', async () => {
+    const t = await setup()
+    expect((await call(t.client, 'pin_chat', { chat: STRANGER, pin: true })).data.error).toMatch(/SEND_ALLOWLIST/)
+    const locked = await setup({ allowSend: false })
+    expect((await call(locked.client, 'mute_chat', { chat: ALICE, hours: 1 })).data.error).toMatch(/ALLOW_SEND=false/)
+    expect(lastChatModify(t.sock)).toBeUndefined()
+    expect(lastChatModify(locked.sock)).toBeUndefined()
   })
 })
