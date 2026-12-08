@@ -47,6 +47,7 @@ const guard = new SendGuard(store, {
 const outboxDir = (): string => {
   const dir = path.join(config.dataDir, 'outbox')
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  fs.chmodSync(dir, 0o700) // recursive cria com 0700, mas não corrige uma pasta que já existia
   return dir
 }
 

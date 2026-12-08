@@ -17,13 +17,15 @@ export function readOutboxImage(dir: string, file: string): OutboxImage {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(file) || file.includes('..')) {
     throw new OutboxError('file must be a plain file name in the outbox folder (letters, digits, dot, dash, underscore)')
   }
+  const dirStat = fs.lstatSync(dir)
+  if (!dirStat.isDirectory()) throw new OutboxError('outbox is not a directory')
   const base = fs.realpathSync(dir)
   const full = path.join(base, file)
   // O_NOFOLLOW + fstat no descritor: fecha a corrida entre o lstat e o read (r4170 ALTA 1). Um symlink
   // plantado depois da checagem não é seguido; o tamanho/tipo vêm do arquivo aberto, não do caminho.
   let fd: number
   try {
-    fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === 'ELOOP') throw new OutboxError('file is not a regular file (symlink)')
@@ -33,6 +35,7 @@ export function readOutboxImage(dir: string, file: string): OutboxImage {
   try {
     const st = fs.fstatSync(fd)
     if (!st.isFile()) throw new OutboxError('file is not a regular file')
+    if (st.nlink !== 1) throw new OutboxError('file must be a single-link regular file')
     if (st.size === 0 || st.size > MAX_IMAGE_BYTES) throw new OutboxError(`image must have 1 to ${MAX_IMAGE_BYTES} bytes`)
     bytes = Buffer.alloc(st.size)
     let off = 0
