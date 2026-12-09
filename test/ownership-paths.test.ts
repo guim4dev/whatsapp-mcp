@@ -28,9 +28,8 @@ const SINKS: Record<string, RegExp> = {
 const EXPECTED = [
   'index.ts :: <top> :: makeWASocket',
   'index.ts :: <top> :: useMultiFileAuthState',
-  'mcp/tools.ts :: <top> :: sockSend',
-  // send_image: same guard.run (lease, verified link, quota) as send_message
-  'mcp/tools.ts :: <top> :: sockSend',
+  // send_message and send_image both send through writeGuarded (tools-common.ts): one site, inside guard.run
+  'mcp/tools-common.ts :: <top> :: sockSend',
   'wa/connection.ts :: doConnect :: openSocket',
   'wa/connection.ts :: ensureEpochDir :: authPointer',
   'wa/connection.ts :: doConnect :: credsWriter',
@@ -121,7 +120,7 @@ describe('volume ownership census (r3856 ALTA 2)', () => {
   })
 
   it('a send runs only inside SendGuard.run, which re-checks the lease', () => {
-    const tools = fs.readFileSync(path.join(SRC, 'mcp/tools.ts'), 'utf8')
+    const tools = fs.readFileSync(path.join(SRC, 'mcp/tools-common.ts'), 'utf8')
     const i = tools.indexOf('sock.sendMessage(')
     expect(tools.slice(Math.max(0, i - 600), i)).toContain('guard.run(')
     const send = fs.readFileSync(path.join(SRC, 'wa/send.ts'), 'utf8')

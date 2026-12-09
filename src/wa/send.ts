@@ -10,6 +10,8 @@ export class SendBlocked extends Error {
 }
 
 export const MAX_TEXT = 4096
+/** Media captions have their own limit, shorter than a text message. */
+export const MAX_CAPTION = 1024
 const PN_SERVER = '@s.whatsapp.net'
 
 /**
@@ -54,6 +56,15 @@ export function isGroupJid(jid: string): boolean {
   return jid.endsWith('@g.us')
 }
 
+/**
+ * Kinds of write the guard admits. Every kind spends the same persisted quota as a text send.
+ * Only "media" has a caption: its text is checked against MAX_CAPTION, every other text against MAX_TEXT.
+ */
+export type WriteKind = 'text' | 'media' | 'reaction' | 'edit' | 'delete' | 'forward' | 'poll' | 'location' | 'contact' | 'read' | 'presence' | 'chat_state' | 'group_admin'
+
+/** One write: its kind, and its text (message text or media caption) when it has one. */
+export type WriteOpts = { kind: WriteKind; text?: string }
+
 export type SendGuardOptions = {
   allowSend: boolean
   /** Phone numbers / PN jids, exact group jids, and the explicit keyword "self" for the owner's own chat. */
@@ -73,13 +84,13 @@ export type LinkBinding<B> = {
 }
 
 /**
- * Policy for send_message. Every check must pass:
+ * Policy for every write (send_message, send_image and the tools that follow them). Every check must pass:
  * 1. ALLOW_SEND is on.
  * 2. The target is an individual phone-number jid or an exact group jid that is on SEND_ALLOWLIST,
  *    or is the pinned account's own number and SEND_ALLOWLIST contains "self".
  * 3. Rate limits per minute, hour and day, consumed atomically before the send and persisted in
  *    the database (restarts do not reset them; a lost reply still counts and is never retried).
- * 4. One send at a time.
+ * 4. One write at a time.
  */
 export class SendGuard {
   private readonly allow: Set<string>
@@ -107,13 +118,25 @@ export class SendGuard {
     return Math.floor((this.opts.now ?? Date.now)() / 1000)
   }
 
-  /** Returns the canonical jid to send to, or throws SendBlocked. Pure check: consumes nothing. */
-  check(target: string, text: string): string {
+  private requireEnabled(): void {
     if (!this.opts.allowSend) {
       throw new SendBlocked('disabled', 'Sending is disabled on this server (ALLOW_SEND=false). Only the owner can enable it.')
     }
-    if (!text || !text.trim()) throw new SendBlocked('invalid', 'text is empty')
-    if (text.length > MAX_TEXT) throw new SendBlocked('invalid', `text is longer than ${MAX_TEXT} characters`)
+  }
+
+  /** Text rule of one write: when there is text, it must not be blank and must fit the limit. */
+  private checkText(text: string | undefined, limit: number, label: string): void {
+    if (text === undefined) return
+    if (!text.trim()) throw new SendBlocked('invalid', `${label} is empty`)
+    if (text.length > limit) throw new SendBlocked('invalid', `${label} is longer than ${limit} characters`)
+  }
+
+  /**
+   * Target policy only: ALLOW_SEND, one canonical target, and the allowlist. It reads no text,
+   * so writes without text use it too. Pure check: consumes nothing.
+   */
+  checkTarget(target: string): string {
+    this.requireEnabled()
     const jid = canonicalTarget(target)
     if (!jid) {
       throw new SendBlocked('invalid', 'target must be one phone number with country code (or <digits>@s.whatsapp.net) or one exact group jid (<digits>@g.us); LIDs and names are not accepted')
@@ -126,18 +149,31 @@ export class SendGuard {
     return jid
   }
 
+  /** Policy of one write: ALLOW_SEND, its text or caption limit, then the target. Pure check: consumes nothing. */
+  checkWrite(target: string, write: WriteOpts): string {
+    this.requireEnabled()
+    if (write.kind === 'media') this.checkText(write.text, MAX_CAPTION, 'caption')
+    else this.checkText(write.text, MAX_TEXT, 'text')
+    return this.checkTarget(target)
+  }
+
+  /** Returns the canonical jid to send a text to, or throws SendBlocked. Pure check: consumes nothing. */
+  check(target: string, text: string): string {
+    return this.checkWrite(target, { kind: 'text', text })
+  }
+
   /**
-   * Runs one send under the policy:
-   * 1. policy check (pure);
+   * Runs one write under the policy:
+   * 1. policy check (pure): ALLOW_SEND, the text or caption limit, and the target;
    * 2. the link must be verified for the pinned account; this process must own the data volume;
    * 3. quota admission in one database write transaction (cannot be double-spent by another
    *    connection or process); a lost reply still counts and is never retried;
    * 4. human delay; then the SAME verified link (generation + account) and ALLOW_SEND are re-checked;
-   * 5. send. One send at a time per process.
+   * 5. the write. One write at a time per process.
    */
-  async run<B, T>(target: string, text: string, link: LinkBinding<B>, delayMs: number, sleep: (ms: number) => Promise<void>, doSend: (jid: string) => Promise<T>): Promise<{ jid: string; result: T }> {
+  async run<B, T>(target: string, write: WriteOpts, link: LinkBinding<B>, delayMs: number, sleep: (ms: number) => Promise<void>, doSend: (jid: string) => Promise<T>): Promise<{ jid: string; result: T }> {
     if (this.busy) throw new SendBlocked('busy', 'another message is being sent; try again in a few seconds')
-    const jid = this.check(target, text)
+    const jid = this.checkWrite(target, write)
     if (this.opts.isOwner && !this.opts.isOwner()) throw new SendBlocked('lease', 'this instance does not own the data volume; try again shortly')
     const bound = link.binding()
     if (!bound) throw new SendBlocked('stale', 'WhatsApp is not connected with the verified account')

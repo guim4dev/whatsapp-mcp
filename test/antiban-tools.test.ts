@@ -293,6 +293,16 @@ describe('send_image', () => {
     expect(locked.sock.sentImages).toEqual([])
   })
 
+  it('refuses a group, even one on the allowlist: send_image is for one person', async () => {
+    const t = await setup()
+    fs.writeFileSync(path.join(t.outboxDir!, 'tela.png'), PNG)
+    const r = await call(t.client, 'send_image', { to: GROUP, file: 'tela.png' })
+    expect(r.isError).toBe(true)
+    expect(r.data.error).toMatch(/one person/)
+    expect(t.sock.sentImages).toEqual([])
+    expect(t.sock.sent).toEqual([])
+  })
+
   it('never reads outside the outbox: paths, dot-dot, hidden files and symlinks are refused', async () => {
     const t = await setup()
     const secret = path.join(t.dir, 'segredo.png')

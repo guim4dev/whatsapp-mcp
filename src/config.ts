@@ -21,9 +21,14 @@ export type Config = {
   timeZone: string
   logLevel: string
   trustProxy: boolean
+  mediaMaxBytes: number
+  mediaInlineMaxBytes: number
+  allowGroupAdmin: boolean
 }
 
 export const MIN_TOKEN_LENGTH = 32
+export const DEFAULT_MEDIA_MAX_BYTES = 20_971_520
+export const DEFAULT_MEDIA_INLINE_MAX_BYTES = 5_242_880
 
 function intEnv(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
   const raw = env[key]
@@ -75,6 +80,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sendRatePerMinute: intEnv(env, 'SEND_RATE_PER_MIN', 5),
     sendRatePerHour: intEnv(env, 'SEND_RATE_PER_HOUR', 20),
     sendRatePerDay: intEnv(env, 'SEND_RATE_PER_DAY', 50),
+    mediaMaxBytes: intEnv(env, 'MEDIA_MAX_BYTES', DEFAULT_MEDIA_MAX_BYTES),
+    mediaInlineMaxBytes: intEnv(env, 'MEDIA_INLINE_MAX_BYTES', DEFAULT_MEDIA_INLINE_MAX_BYTES),
+    allowGroupAdmin: boolEnv(env, 'ALLOW_GROUP_ADMIN', false),
     retentionDays: intEnv(env, 'RETENTION_DAYS', 0),
     timeZone: env.TZ_OUT || 'America/Sao_Paulo',
     logLevel: env.LOG_LEVEL || 'info',
