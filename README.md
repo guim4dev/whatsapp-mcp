@@ -215,7 +215,8 @@ As ferramentas de escrita, incluindo `send_message`, `send_image` e `send_media`
 2. O destino está em `SEND_ALLOWLIST`. Aceita:
    - `self`: o número vinculado, para mandar mensagem para você mesmo;
    - um número com DDI;
-   - o jid exato de um grupo, no formato `<dígitos>@g.us`.
+   - o jid exato de um grupo, no formato `<dígitos>@g.us`;
+   - `*`: qualquer número ou grupo válido. Os limites de taxa continuam valendo.
 
    Nomes de grupo, LIDs e listas de transmissão são recusados.
 3. Os limites de taxa não estouraram: `SEND_RATE_PER_MIN` (padrão 5), `SEND_RATE_PER_HOUR` (20) e `SEND_RATE_PER_DAY` (50). A contagem fica no banco. Um reinício não zera os limites.
@@ -266,7 +267,7 @@ Use o servidor em uma máquina sua. Leia esta seção antes de expor qualquer po
 | `PUBLIC_HOST` | vazio | host público esperado (só com `TRUST_PROXY=true`) |
 | `PROXY_SECRET` | vazio | segredo que o proxy envia em `X-WA-Proxy-Auth` (≥ 32 caracteres; só com `TRUST_PROXY=true`) |
 | `ALLOW_SEND` | `false` | liga o envio |
-| `SEND_ALLOWLIST` | `self` | destinos permitidos, separados por vírgula: `self`, números com DDI e jids exatos de grupo |
+| `SEND_ALLOWLIST` | `self` | destinos permitidos, separados por vírgula: `self`, números com DDI, jids exatos de grupo, ou `*` para qualquer destino válido |
 | `SEND_RATE_PER_MIN` / `_HOUR` / `_DAY` | 5 / 20 / 50 | limites de envio |
 | `ALLOW_GROUP_ADMIN` | `false` | liga `create_group` e `update_group_participants` (também exige `ALLOW_SEND`) |
 | `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | tamanho máximo de arquivo em `send_media` e teto de `get_media` |

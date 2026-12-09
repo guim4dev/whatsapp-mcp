@@ -74,6 +74,16 @@ describe('send guard: policy', () => {
     expect(reason(() => noSelf.check(OWNER_PN, 'oi'))).toBe('not_allowlisted')
   })
 
+  it('"*" admits any valid target but still rejects invalid ones and needs ALLOW_SEND', () => {
+    const all = guard({ allowlist: ['*'] }).g
+    expect(all.check(BOB_PN, 'oi')).toBe(BOB_PN)
+    expect(all.check(GROUP, 'oi')).toBe(GROUP)
+    expect(all.check(OWNER_PN, 'oi')).toBe(OWNER_PN)
+    expect(reason(() => all.check(ALICE_LID, 'oi'))).toBe('invalid')
+    expect(reason(() => all.check('Grupo Teste', 'oi'))).toBe('invalid')
+    expect(reason(() => guard({ allowlist: ['*'], allowSend: false }).g.check(BOB_PN, 'oi'))).toBe('disabled')
+  })
+
   it('rejects empty and oversized text', () => {
     const { g } = guard()
     expect(reason(() => g.check(ALICE_PN, '  '))).toBe('invalid')
