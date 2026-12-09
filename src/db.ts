@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { BufferJSON } from '@whiskeysockets/baileys'
 
 export type ChatKind = 'user' | 'group' | 'broadcast' | 'newsletter' | 'other'
 
@@ -15,6 +16,9 @@ export type ChatRow = {
   preview_from_me: number | null
 }
 
+/** Download fields of a media message (see MEDIA_RAW_FIELDS in ingest.ts), plus `kind`, the submessage key. */
+export type MediaRaw = { kind: string } & Record<string, unknown>
+
 export type MessageRecord = {
   chatJid: string
   id: string
@@ -25,6 +29,8 @@ export type MessageRecord = {
   type: string
   text: string | null
   media?: Record<string, unknown> | null
+  mediaRaw?: MediaRaw | null
+  quotedId?: string | null
 }
 
 export type MessageRow = {
@@ -39,6 +45,7 @@ export type MessageRow = {
   media_json: string | null
   edited_ts: number | null
   deleted: number
+  quoted_id: string | null
 }
 
 export type ContactRow = {
@@ -98,6 +105,8 @@ CREATE TABLE IF NOT EXISTS messages (
   media_json TEXT,
   edited_ts INTEGER,
   deleted INTEGER NOT NULL DEFAULT 0,
+  media_raw TEXT,
+  quoted_id TEXT,
   UNIQUE (chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat_jid, ts);
@@ -123,6 +132,14 @@ CREATE TABLE IF NOT EXISTS groups (
   size INTEGER,
   participants_json TEXT,
   updated_ts INTEGER
+);
+CREATE TABLE IF NOT EXISTS reactions (
+  chat_jid TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  ts INTEGER,
+  PRIMARY KEY (chat_jid, msg_id, sender)
 );
 CREATE TABLE IF NOT EXISTS send_log (ts INTEGER NOT NULL, target TEXT NOT NULL);
 `
@@ -155,10 +172,28 @@ export class Store {
     }
     this.db = new DatabaseSync(file)
     this.db.exec(SCHEMA)
+    this.migrate()
     if (file !== ':memory:') {
       for (const f of [file, `${file}-wal`, `${file}-shm`]) {
         if (fs.existsSync(f)) fs.chmodSync(f, 0o600)
       }
+    }
+  }
+
+  /** Adds media_raw and quoted_id to databases created before them. The write lock is taken only when a column is missing. */
+  private migrate(): void {
+    const missing = (): string[] => {
+      const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name))
+      return ['media_raw', 'quoted_id'].filter((c) => !have.has(c))
+    }
+    if (missing().length === 0) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const col of missing()) this.db.exec(`ALTER TABLE messages ADD COLUMN ${col} TEXT`)
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
     }
   }
 
@@ -354,15 +389,17 @@ export class Store {
   // ---------- messages ----------
   upsertMessage(m: MessageRecord): void {
     this.run(
-      `INSERT INTO messages(chat_jid, id, from_me, sender, sender_name, ts, type, text, media_json)
-       VALUES ($chat, $id, $from_me, $sender, $sender_name, $ts, $type, $text, $media)
+      `INSERT INTO messages(chat_jid, id, from_me, sender, sender_name, ts, type, text, media_json, media_raw, quoted_id)
+       VALUES ($chat, $id, $from_me, $sender, $sender_name, $ts, $type, $text, $media, $raw, $quoted)
        ON CONFLICT(chat_jid, id) DO UPDATE SET
          sender = COALESCE(excluded.sender, messages.sender),
          sender_name = COALESCE(excluded.sender_name, messages.sender_name),
          type = CASE WHEN messages.deleted = 1 THEN messages.type ELSE excluded.type END,
          text = CASE WHEN messages.deleted = 1 OR messages.edited_ts IS NOT NULL THEN messages.text
                      ELSE COALESCE(excluded.text, messages.text) END,
-         media_json = COALESCE(excluded.media_json, messages.media_json)`,
+         media_json = CASE WHEN messages.deleted = 1 THEN messages.media_json ELSE COALESCE(excluded.media_json, messages.media_json) END,
+         media_raw = CASE WHEN messages.deleted = 1 THEN messages.media_raw ELSE COALESCE(excluded.media_raw, messages.media_raw) END,
+         quoted_id = CASE WHEN messages.deleted = 1 THEN messages.quoted_id ELSE COALESCE(excluded.quoted_id, messages.quoted_id) END`,
       {
         $chat: m.chatJid,
         $id: m.id,
@@ -373,6 +410,8 @@ export class Store {
         $type: m.type,
         $text: m.text,
         $media: m.media ? JSON.stringify(m.media) : null,
+        $raw: m.mediaRaw ? JSON.stringify(m.mediaRaw, BufferJSON.replacer) : null,
+        $quoted: m.quotedId ?? null,
       },
     )
     this.upsertChat({ jid: m.chatJid, lastTs: m.ts })
@@ -389,7 +428,7 @@ export class Store {
   }
 
   markDeleted(chatJid: string, id: string): boolean {
-    const r = this.run("UPDATE messages SET deleted = 1, text = NULL, media_json = NULL, type = 'deleted' WHERE chat_jid = $chat AND id = $id", {
+    const r = this.run("UPDATE messages SET deleted = 1, text = NULL, media_json = NULL, media_raw = NULL, quoted_id = NULL, type = 'deleted' WHERE chat_jid = $chat AND id = $id", {
       $chat: chatJid,
       $id: id,
     })
@@ -418,7 +457,7 @@ export class Store {
     // after-only queries read forward from the cursor; everything else reads the newest first.
     const order = opts.after !== undefined && opts.before === undefined ? 'ASC' : 'DESC'
     const rows = this.all<MessageRow>(
-      `SELECT chat_jid, id, from_me, sender, sender_name, ts, type, text, media_json, edited_ts, deleted
+      `SELECT chat_jid, id, from_me, sender, sender_name, ts, type, text, media_json, edited_ts, deleted, quoted_id
        FROM messages WHERE ${where.join(' AND ')} ORDER BY ts ${order}, rowid ${order} LIMIT $limit`,
       p,
     )
@@ -444,7 +483,7 @@ export class Store {
       p.$until = opts.until
     }
     return this.all<MessageRow>(
-      `SELECT m.chat_jid, m.id, m.from_me, m.sender, m.sender_name, m.ts, m.type, m.text, m.media_json, m.edited_ts, m.deleted
+      `SELECT m.chat_jid, m.id, m.from_me, m.sender, m.sender_name, m.ts, m.type, m.text, m.media_json, m.edited_ts, m.deleted, m.quoted_id
        FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
        WHERE ${where.join(' AND ')}
        ORDER BY m.ts DESC LIMIT $limit`,
@@ -452,9 +491,70 @@ export class Store {
     )
   }
 
+  /** The row with this id under the first chat jid that has it. Deleted rows are returned too. */
+  getMessage(chatJids: string[], id: string): MessageRow | null {
+    for (const chat of chatJids) {
+      const row = this.get<MessageRow>(
+        `SELECT chat_jid, id, from_me, sender, sender_name, ts, type, text, media_json, edited_ts, deleted, quoted_id
+         FROM messages WHERE chat_jid = $chat AND id = $id`,
+        { $chat: chat, $id: id },
+      )
+      if (row) return row
+    }
+    return null
+  }
+
+  /** Raw media of a message under the first chat jid that has it. Buffers are restored. */
+  getMediaRaw(chatJids: string[], id: string): { kind: string; fields: Record<string, any> } | null {
+    for (const chat of chatJids) {
+      const row = this.get<{ media_raw: string }>(
+        'SELECT media_raw FROM messages WHERE chat_jid = $chat AND id = $id AND media_raw IS NOT NULL',
+        { $chat: chat, $id: id },
+      )
+      if (row) {
+        const { kind, ...fields } = JSON.parse(row.media_raw, BufferJSON.reviver) as { kind: string } & Record<string, any>
+        return { kind, fields }
+      }
+    }
+    return null
+  }
+
+  /** Retention: deletes messages and reactions older than `ts` in one transaction. Returns the number of messages removed. */
   pruneOlderThan(ts: number): number {
-    const r = this.run('DELETE FROM messages WHERE ts < $ts', { $ts: ts })
-    return Number(r.changes)
+    return this.transaction(() => {
+      const r = this.run('DELETE FROM messages WHERE ts < $ts', { $ts: ts })
+      this.run('DELETE FROM reactions WHERE ts < $ts', { $ts: ts })
+      return Number(r.changes)
+    })
+  }
+
+  // ---------- reactions ----------
+  /** One reaction per reactor and target message. An empty emoji removes the reactor's reaction. */
+  upsertReaction(r: { chatJid: string; msgId: string; sender: string; emoji: string | null; ts: number }): void {
+    if (!r.emoji) {
+      this.run('DELETE FROM reactions WHERE chat_jid = $chat AND msg_id = $msg AND sender = $sender', {
+        $chat: r.chatJid,
+        $msg: r.msgId,
+        $sender: r.sender,
+      })
+      return
+    }
+    this.run(
+      `INSERT INTO reactions(chat_jid, msg_id, sender, emoji, ts) VALUES ($chat, $msg, $sender, $emoji, $ts)
+       ON CONFLICT(chat_jid, msg_id, sender) DO UPDATE SET emoji = excluded.emoji, ts = excluded.ts`,
+      { $chat: r.chatJid, $msg: r.msgId, $sender: r.sender, $emoji: r.emoji, $ts: r.ts },
+    )
+  }
+
+  getReactions(chatJids: string[], ids: string[]): { msg_id: string; sender: string; emoji: string }[] {
+    if (!chatJids.length || !ids.length) return []
+    const p: Record<string, SQLInputValue> = {}
+    const chats = bindList('c', chatJids, p)
+    const msgs = bindList('i', ids, p)
+    return this.all<{ msg_id: string; sender: string; emoji: string }>(
+      `SELECT msg_id, sender, emoji FROM reactions WHERE chat_jid IN (${chats}) AND msg_id IN (${msgs})`,
+      p,
+    )
   }
 
   // ---------- groups ----------
@@ -573,6 +673,16 @@ export class Store {
       lastMessageTs: this.get<{ t: number | null }>('SELECT MAX(ts) AS t FROM messages')?.t ?? null,
     }
   }
+}
+
+/** Binds each value to a named parameter ($<prefix>0, $<prefix>1, ...) and returns the SQL list. */
+function bindList(prefix: string, values: string[], p: Record<string, SQLInputValue>): string {
+  return values
+    .map((v, i) => {
+      p[`$${prefix}${i}`] = v
+      return `$${prefix}${i}`
+    })
+    .join(', ')
 }
 
 function likeEscape(s: string): string {

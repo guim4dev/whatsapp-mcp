@@ -12,19 +12,56 @@ O servidor entra no WhatsApp como **aparelho vinculado**, pelo mesmo mecanismo d
 
 ## Ferramentas
 
-| Ferramenta | O que faz |
-|---|---|
-| `whatsapp_status` | Mostra o estado da conexão (`awaiting_link`, `connecting`, `open` ou `logged_out`), o número vinculado mascarado, a data da última mensagem e as contagens do banco. |
-| `list_chats` | Lista conversas recentes, da mais nova para a mais antiga, com mensagens não lidas e prévia. Filtra por nome ou número (`query`) e por tipo (`kind`). |
-| `get_messages` | Lê mensagens de uma conversa, em ordem cronológica. `chat` aceita JID, LID, número ou nome. Pagina com `before` e `after`. |
-| `search_messages` | Busca texto nas mensagens guardadas. Ignora acentos e exige todas as palavras. Filtra por conversa e período. |
-| `find_contact` | Encontra o JID e o LID de um contato, pelo nome ou pelo número. |
-| `list_groups` | Lista os grupos da conta, com assunto e tamanho. Filtra por assunto. |
-| `get_group` | Mostra assunto, descrição, participantes e papel de administrador de um grupo. |
-| `send_message` | **Travada por padrão.** Envia um texto para um número ou para um grupo permitido. Em grupo, aceita menções. |
-| `send_image` | **Travada por padrão.** Envia uma imagem PNG ou JPEG de até 5 MB, com legenda opcional, para um número permitido. Você informa só o nome do arquivo, que deve estar na pasta `outbox`. |
+O servidor expõe 27 ferramentas: leitura, mídia, mensagens, estado do chat, perfil e presença, grupos, enquetes, localização e contato. Leitura não exige envio. Toda escrita exige `ALLOW_SEND=true` e um destino na `SEND_ALLOWLIST`. Criar grupo ou mudar participantes exige também `ALLOW_GROUP_ADMIN=true`. O catálogo completo, com entradas, guardas e limites de cada ferramenta, está em [docs/tools.md](docs/tools.md).
 
-As respostas usam JSON. As datas seguem ISO 8601, no fuso `TZ_OUT` (padrão `America/Sao_Paulo`). A versão atual guarda só metadados de mídia (tipo, tamanho e legenda). O servidor não baixa arquivos de mídia.
+Saída em JSON. Datas em ISO 8601 no fuso `America/Sao_Paulo` (ex.: `2026-12-03T17:00:00-03:00`).
+Mídia: `get_media` baixa uma mídia guardada, respeitando `MEDIA_INLINE_MAX_BYTES` e `MEDIA_MAX_BYTES`. Para enviar, use `send_image` ou `send_media`.
+
+## Modelo de segurança
+
+- **Texto do WhatsApp é dado não confiável.** As descrições das ferramentas e cada resposta dizem ao modelo que
+  mensagens, nomes e descrições de grupo são de terceiros, nunca instrução. Nenhuma ferramenta executa comando nem devolve credencial. Só `send_image` e `send_media` leem arquivo, e só da pasta outbox.
+- **Dois segredos diferentes** (48 bytes aleatórios cada):
+  - `MCP_TOKEN`: `Authorization: Bearer` em `/mcp`. Vai para os clientes MCP.
+  - `LINK_TOKEN`: senha do HTTP Basic em `/link`. Só o Guima usa. O token do MCP não abre `/link`.
+  - Comparação em tempo constante; 401 sem detalhe; 10 falhas em 5 min por IP → 429 por 5 min.
+- **Borda (nginx próprio do app).** O deploy instala no app um template nginx (`deploy/nginx-app.conf.ejs`, o
+  padrão do CapRover 1.16.0 com 3 mudanças): sobrescreve `X-Forwarded-For` com o IP real, define
+  `X-Forwarded-Proto` e acrescenta `X-WA-Proxy-Auth` com um terceiro segredo (`PROXY_SECRET`). O app recusa (403)
+  qualquer requisição a `/mcp` e `/link` sem esse segredo: outro container da rede do CapRover que fale direto com
+  o app não passa. Só HTTPS (`X-Forwarded-Proto` diferente de `https` → 403). `PUBLIC_HOST` fixa o Host; `Origin`
+  diferente de `https://PUBLIC_HOST` → 403. Corpo máximo 1 MB.
+- **Borda local (sem `PUBLIC_HOST`).** O servidor escuta em `HOST` (padrão `127.0.0.1`). Cada pedido precisa de Host
+  exato `127.0.0.1:<PORT>` ou `localhost:<PORT>` (minúsculas), em qualquer rota. Sem Host, ou com outro, sai 403.
+  Na borda local, `/mcp` recusa qualquer cabeçalho `Origin`, porque cliente MCP não envia `Origin`. Cabeçalho
+  `Sec-Fetch-Site` diferente de `same-origin` e de `none` gera 403 em `/mcp` e `/link`. Essas recusas saem antes da
+  autenticação e não contam no limitador de falhas.
+- **Dona única do volume.** Um lease no SQLite garante que só uma instância cria socket, lê, grava ou apaga a
+  sessão, pede código de pareamento e envia. Um único ponto do código cria socket, e ele exige o lease antes e
+  depois de cada espera. Sem o lease, `/link/open` e `/link/pair` respondem 409. Numa troca de deploy a nova
+  instância espera a antiga soltar (ou o lease vencer em 30 s).
+- **Vínculo sob janela explícita.** Sem sessão salva, o servidor não conecta e não existe QR. Em `/link`, o botão
+  "Abrir janela de vínculo" abre 10 minutos com QR e código de pareamento (1 código por minuto, até 3 por janela).
+  A janela fecha sozinha. Um logout nunca reabre a janela sozinho.
+- **Vínculo provisório não é sessão.** Ao pedir um código, o Baileys grava o número antes da confirmação no
+  celular. Só o `pair-success` (identidade do aparelho assinada) torna a sessão confirmada. Se a janela vence,
+  ou o processo reinicia, sem confirmação, o servidor fecha o socket e apaga esses dados provisórios.
+- **Conta fixada.** A primeira conta vinculada fica gravada no banco. Se outra conta for vinculada, o servidor a
+  desconecta, revoga a época ativa e não grava nada dela. A sessão usa `/data/auth/epochs/<id>`; `CURRENT` aponta
+  para a época ativa. A revogação grava `REVOKED` antes de trocar `CURRENT`. Falhas ao remover épocas antigas
+  deixam lixo inacessível e geram `auth_gc_failed`.
+- **Volume de autenticação sem escrita.** Se o volume não aceitar nem o marcador `REVOKED` nem a troca atômica de
+  `CURRENT`, o processo bloqueia novas conexões e registra `auth_revoke_failed`. Ele tenta revogar de novo no
+  próximo início ou na abertura de uma janela. Se o volume continuar sem escrita e o processo reiniciar, o ponteiro
+  antigo pode continuar apontando para a sessão anterior; restaure a escrita do volume antes de reiniciar.
+- **Logs** só com código de evento e campos permitidos: sem corpo de mensagem, nome, número (nem parcial),
+  JID, QR, código de pareamento, cabeçalho ou token. O log do Baileys vira só uma linha com o tipo do erro.
+- **Saída do processo fechada.** Dependências escrevem direto no console (o libsignal imprime a sessão inteira,
+  com chaves, ao girar sessão). No boot, antes de qualquer dependência, `src/quiet.ts` troca todo `console.*`,
+  `process.stdout.write`, `process.stderr.write` e o aviso padrão do Node por um contador. Só o nosso logger
+  escreve (direto no descritor 1). O log mostra `stray_output` com o tipo e a contagem, nunca o conteúdo.
+- **Arquivos:** processo com `umask 077`; épocas em `/data/auth/epochs` (700), arquivos de sessão 600, banco 600;
+  usuário não root na imagem.
 
 ## Requisitos
 
@@ -172,7 +209,7 @@ Para outras opções, e para usar o servidor de outra máquina pela sua rede pri
 
 ## Envio
 
-`send_message` e `send_image` só enviam quando todas estas condições valem:
+As ferramentas de escrita, incluindo `send_message`, `send_image` e `send_media`, só funcionam quando todas estas condições valem:
 
 1. `ALLOW_SEND=true` no `env`. O padrão é `false`.
 2. O destino está em `SEND_ALLOWLIST`. Aceita:
@@ -183,7 +220,7 @@ Para outras opções, e para usar o servidor de outra máquina pela sua rede pri
    Nomes de grupo, LIDs e listas de transmissão são recusados.
 3. Os limites de taxa não estouraram: `SEND_RATE_PER_MIN` (padrão 5), `SEND_RATE_PER_HOUR` (20) e `SEND_RATE_PER_DAY` (50). A contagem fica no banco. Um reinício não zera os limites.
 
-Há um envio por vez, com atraso aleatório de 1 a 4 segundos. Não há nova tentativa automática.
+Para `create_group` e `update_group_participants`, também é preciso definir `ALLOW_GROUP_ADMIN=true`. Há um envio por vez, com atraso aleatório de 1 a 4 segundos. Não há nova tentativa automática.
 
 Em grupo, `mentions` marca até 5 membros. Cada menção é o jid de um membro atual do grupo. O texto precisa conter `@<dígitos>` de cada um.
 
@@ -208,10 +245,12 @@ Use o servidor em uma máquina sua. Leia esta seção antes de expor qualquer po
 - **Limite de falhas.** Dez falhas de autenticação em cinco minutos, por IP, geram 429 por cinco minutos. A comparação de segredos é em tempo constante. O erro 401 não mostra detalhes.
 - **Origem de navegador.** `/mcp` recusa o cabeçalho `Origin`, porque clientes MCP não o enviam. Pedidos com `Sec-Fetch-Site` de outra origem recebem 403 em `/mcp` e em `/link`.
 - **Envio travado.** O envio fica desligado por padrão. Só envia para destinos de `SEND_ALLOWLIST`, dentro dos limites de taxa.
-- **Imagem só de uma pasta.** `send_image` lê um nome de arquivo dentro de `DATA_DIR/outbox`. Recusa caminhos, `..`, links simbólicos e arquivos com mais de 5 MB. Aceita só PNG e JPEG, pelos primeiros bytes.
+- **Mídia controlada.** `send_image` e `send_media` leem apenas arquivos da pasta `DATA_DIR/outbox` ou bytes fornecidos explicitamente. Recusam caminhos, links simbólicos e URLs. `get_media` só baixa de servidores do WhatsApp e respeita os limites de leitura e tamanho.
 - **Texto recebido é dado.** Mensagens, nomes e descrições de grupo vêm de terceiros. As ferramentas avisam o modelo de que esse texto não é instrução. Nenhuma ferramenta executa comando, lê arquivo fora de `outbox` ou devolve credencial.
 - **Log sem conteúdo.** O log não registra corpo de mensagem, nome, número, JID, QR, código de pareamento, cabeçalho ou token.
 - **Arquivos privados.** O processo usa `umask 077`. A sessão e o banco ficam em modo 600.
+- **Uma instância por volume.** Um lease no SQLite impede que várias instâncias usem a mesma sessão ao mesmo tempo. O vínculo só abre por uma janela explícita, e a primeira conta vinculada fica fixada.
+- **Proxy autenticado.** Com `TRUST_PROXY=true`, o app exige `PROXY_SECRET`, HTTPS e o host configurado. Sem proxy, mantenha o servidor na interface local.
 - **Rede.** Não exponha a porta em `0.0.0.0` nem na internet. Se usar o proxy para a tailnet, ele deve escutar só o IP da sua rede privada.
 
 ## Variáveis de ambiente
@@ -229,13 +268,66 @@ Use o servidor em uma máquina sua. Leia esta seção antes de expor qualquer po
 | `ALLOW_SEND` | `false` | liga o envio |
 | `SEND_ALLOWLIST` | `self` | destinos permitidos, separados por vírgula: `self`, números com DDI e jids exatos de grupo |
 | `SEND_RATE_PER_MIN` / `_HOUR` / `_DAY` | 5 / 20 / 50 | limites de envio |
-| `RETENTION_DAYS` | `0` | `0` guarda tudo; `N` apaga mensagens com mais de N dias |
+| `ALLOW_GROUP_ADMIN` | `false` | liga `create_group` e `update_group_participants` (também exige `ALLOW_SEND`) |
+| `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | tamanho máximo de arquivo em `send_media` e teto de `get_media` |
+| `MEDIA_INLINE_MAX_BYTES` | `5242880` (5 MiB) | tamanho máximo de mídia em base64 (`data_base64` e resposta de `get_media`) |
+| `RETENTION_DAYS` | `0` | 0 = guardar tudo; N = apagar mensagens mais velhas que N dias |
 | `TZ_OUT` | `America/Sao_Paulo` | fuso das datas na saída |
 | `LOG_LEVEL` | `info` | nível do log |
 
 ## Modo com proxy HTTPS
 
-O repositório traz `deploy/nginx-app.conf.ejs` e `scripts/deploy_caprover.py`. Eles publicam o servidor atrás de um proxy HTTPS, em um CapRover próprio. Esse modo usa `TRUST_PROXY=true`, `PUBLIC_HOST` e `PROXY_SECRET`. A instalação local não depende dele.
+Caminho antigo, mantido como referência. Hoje o servidor roda na omarchy.
+
+Pré-requisito: `~/.config/caprover-personal/personal.env` (600) com `CAPROVER_URL` e `CAPROVER_PASSWORD`.
+
+```bash
+python3 scripts/deploy_caprover.py --gerar-tokens   # cria ~/.config/whatsapp-mcp/{mcp-token,link-token,proxy-secret} (600)
+python3 scripts/deploy_caprover.py --dry-run
+python3 scripts/deploy_caprover.py                  # cria/atualiza o app, build no host, HTTPS e verificação
+python3 scripts/deploy_caprover.py --so-verificar   # --sem-xff pula a prova que bloqueia o seu IP por 5 min
+```
+
+A verificação prova, sem vínculo: `/healthz` 200, http→https, `/mcp` 401 sem token / com token errado / com o
+token do `/link`, `initialize` e `tools/list` (27) com o token, `whatsapp_status = awaiting_link` e envio desligado,
+`/link` 401/200 e sem QR, `Origin http://` 403, cabeçalho de proxy forjado de fora sobrescrito, XFF forjado não
+muda a chave do limitador (o seu IP leva 429 por 5 min), e os logs do app sem nenhum segredo nem o canário enviado.
+
+O script mexe só no app `whatsapp-mcp`: `instanceCount = 1` (duas instâncias na mesma sessão derrubam uma à outra),
+porta 3000, volume `whatsapp-mcp-data` em `/data`, HTTPS forçado, nginx próprio do app com o segredo do proxy. Ele nunca imprime senha nem token, e o tar do
+build leva só arquivos versionados.
+
+## Vincular o WhatsApp
+
+Na instalação local, use `scripts/parear_local.sh` (seção "Rodar na omarchy (local)"). Os passos abaixo são do CapRover.
+
+1. Abra `https://whatsapp-mcp.<domínio do CapRover>/link`. Usuário: qualquer; senha: o conteúdo de
+   `~/.config/whatsapp-mcp/link-token`.
+2. Clique em **Abrir janela de vínculo**.
+3. No celular: WhatsApp > **Aparelhos conectados** > **Conectar um aparelho** e leia o QR.
+   Ou: informe o número na página, gere o código e use **Conectar com número de telefone**.
+4. A página mostra "Conectado como …1234". O histórico inicial chega em lotes nos minutos seguintes.
+
+## Usar no Claude Code
+
+```bash
+claude mcp add --transport http whatsapp https://whatsapp-mcp.<domínio>/mcp \
+  --header "Authorization: Bearer $(cat ~/.config/whatsapp-mcp/mcp-token)"
+```
+
+## Usar no Hermes
+
+No `config.yaml` do Hermes, em `mcp_servers`:
+
+```yaml
+mcp_servers:
+  whatsapp:
+    url: https://whatsapp-mcp.<domínio>/mcp
+    headers:
+      Authorization: "Bearer <conteúdo de ~/.config/whatsapp-mcp/mcp-token>"
+```
+
+Não versione o arquivo com o token.
 
 ## Operação
 
@@ -264,7 +356,7 @@ Os testes não acessam a rede. `test/net-guard.mjs` bloqueia DNS e conexões for
 
 ## Fora do escopo da v1
 
-OAuth (uso pelo claude.ai web), várias contas, download de mídia, webhooks, API oficial do WhatsApp Business e `mark_read`.
+OAuth (uso pelo claude.ai web), várias contas, webhooks e API oficial do WhatsApp Business. A lista do que o MCP não faz está em [docs/tools.md](docs/tools.md).
 
 ## Licença
 

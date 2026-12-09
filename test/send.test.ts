@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Store } from '../src/db.js'
-import { SendBlocked, SendGuard, canonicalGroup, canonicalPn } from '../src/wa/send.js'
+import { MAX_CAPTION, MAX_TEXT, SendBlocked, SendGuard, canonicalGroup, canonicalPn } from '../src/wa/send.js'
 import { ALICE_LID, ALICE_PN, BOB_PN, GROUP, OWNER_PN, memStore, tmpDir } from './fakes.js'
 
 const noSleep = async () => {}
@@ -81,25 +81,63 @@ describe('send guard: policy', () => {
   })
 })
 
+describe('send guard: checkTarget and writes without text', () => {
+  it('checkTarget applies the target policy alone: no text check and no quota', () => {
+    const { g, store } = guard()
+    expect(g.checkTarget(ALICE_PN)).toBe(ALICE_PN)
+    expect(g.checkTarget(OWNER_PN)).toBe(OWNER_PN)
+    expect(reason(() => g.checkTarget(BOB_PN))).toBe('not_allowlisted')
+    expect(reason(() => g.checkTarget(ALICE_LID))).toBe('invalid')
+    expect(store.sendsSince(0)).toBe(0)
+  })
+
+  it('checkTarget refuses every target while ALLOW_SEND is off', () => {
+    const { g } = guard({ allowSend: false })
+    expect(reason(() => g.checkTarget(ALICE_PN))).toBe('disabled')
+  })
+
+  it('checkTarget takes a group only by its exact jid, and only when that jid is on the allowlist', () => {
+    const { g } = guard({ allowlist: ['self', GROUP] })
+    expect(g.checkTarget(GROUP)).toBe(GROUP)
+    expect(reason(() => g.checkTarget('120363000000000002@g.us'))).toBe('not_allowlisted')
+    expect(reason(() => g.checkTarget('Grupo Teste'))).toBe('invalid')
+  })
+
+  it('a write without text (a reaction) spends the same quota as a text send', async () => {
+    const { g } = guard({ perMinute: 2 })
+    await g.run(ALICE_PN, { kind: 'text', text: 'um' }, link(), 0, noSleep, ok)
+    await g.run(ALICE_PN, { kind: 'reaction' }, link(), 0, noSleep, ok)
+    await expect(g.run(ALICE_PN, { kind: 'presence' }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_minute' })
+  })
+
+  it('a media caption has the caption limit; a text message has MAX_TEXT', async () => {
+    const { g } = guard({ perMinute: 100, perHour: 100, perDay: 100 })
+    const longer = 'x'.repeat(MAX_CAPTION + 1)
+    await expect(g.run(ALICE_PN, { kind: 'media', text: longer }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'invalid' })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: longer }, link(), 0, noSleep, ok)).resolves.toMatchObject({ jid: ALICE_PN })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x'.repeat(MAX_TEXT + 1) }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'invalid' })
+  })
+})
+
 describe('send guard: admission and binding', () => {
   it('quota is consumed before the send, a lost reply still counts, and a restart does not reset it', async () => {
     const { g, store } = guard()
-    await g.run(ALICE_PN, 'um', link(), 0, noSleep, ok)
-    await g.run(ALICE_PN, 'dois', link(), 0, noSleep, async () => {
+    await g.run(ALICE_PN, { kind: 'text', text: 'um' }, link(), 0, noSleep, ok)
+    await g.run(ALICE_PN, { kind: 'text', text: 'dois' }, link(), 0, noSleep, async () => {
       throw new Error('reply lost')
     }).catch(() => {})
     const restarted = new SendGuard(store, { allowSend: true, allowlist: [ALICE_PN], perMinute: 2, perHour: 10, perDay: 20 })
-    await expect(restarted.run(ALICE_PN, 'tres', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_minute' })
+    await expect(restarted.run(ALICE_PN, { kind: 'text', text: 'tres' }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_minute' })
   })
 
   it('hour and day limits', async () => {
     let now = 1_700_000_000_000
     const { g, store } = guard({ perMinute: 100, perHour: 3, perDay: 4, now: () => now })
     for (let i = 0; i < 3; i++) store.recordSend(ALICE_PN, Math.floor(now / 1000) - 100)
-    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_hour' })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x' }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_hour' })
     now += 2 * 3600 * 1000
     store.recordSend(ALICE_PN, Math.floor(now / 1000) - 7200 + 10)
-    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_day' })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x' }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'rate_day' })
   })
 
   it('two database connections (two processes) cannot both take the last slot', () => {
@@ -123,8 +161,8 @@ describe('send guard: admission and binding', () => {
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
     const sent: string[] = []
-    const first = g.run(ALICE_PN, 'a', link(), 0, () => gate, async (j) => sent.push(j))
-    await expect(g.run(ALICE_PN, 'b', link(), 0, noSleep, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'busy' })
+    const first = g.run(ALICE_PN, { kind: 'text', text: 'a' }, link(), 0, () => gate, async (j) => sent.push(j))
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'b' }, link(), 0, noSleep, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'busy' })
     release()
     await first
     expect(sent).toEqual([ALICE_PN])
@@ -132,16 +170,16 @@ describe('send guard: admission and binding', () => {
 
   it('refuses when the link is not verified, and when it changes during the delay', async () => {
     const { g } = guard({ perMinute: 10 })
-    await expect(g.run(ALICE_PN, 'x', link(null), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'stale' })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x' }, link(null), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'stale' })
     const l = link()
     const sent: string[] = []
     const swap = async () => {
       l.current = { generation: 2, accountPn: OWNER_PN } // reconnect happened while waiting
     }
-    await expect(g.run(ALICE_PN, 'x', l, 0, swap, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'stale' })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x' }, l, 0, swap, async (j) => sent.push(j))).rejects.toMatchObject({ reason: 'stale' })
     const l2 = link()
     await expect(
-      g.run(ALICE_PN, 'x', l2, 0, async () => {
+      g.run(ALICE_PN, { kind: 'text', text: 'x' }, l2, 0, async () => {
         l2.current = { generation: 1, accountPn: BOB_PN } // another account
       }, async (j) => sent.push(j)),
     ).rejects.toMatchObject({ reason: 'stale' })
@@ -151,9 +189,9 @@ describe('send guard: admission and binding', () => {
   it('refuses without the single-owner lease', async () => {
     let owner = false
     const { g } = guard({ isOwner: () => owner })
-    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'lease' })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x' }, link(), 0, noSleep, ok)).rejects.toMatchObject({ reason: 'lease' })
     owner = true
-    await expect(g.run(ALICE_PN, 'x', link(), 0, noSleep, ok)).resolves.toMatchObject({ jid: ALICE_PN })
+    await expect(g.run(ALICE_PN, { kind: 'text', text: 'x' }, link(), 0, noSleep, ok)).resolves.toMatchObject({ jid: ALICE_PN })
   })
 })
 

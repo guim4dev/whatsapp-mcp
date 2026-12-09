@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import pino from 'pino'
-import makeWASocket, { Browsers, BufferJSON, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import makeWASocket, { Browsers, BufferJSON, downloadMediaMessage, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 import { loadConfig } from './config.js'
 import { Store } from './db.js'
 import { baileysLogger, createLogger } from './log.js'
@@ -12,6 +12,7 @@ import { createHttpServer } from './http/server.js'
 import { createMcpServer } from './mcp/tools.js'
 import { AntiBanGuard } from './wa/antiban.js'
 import { WhatsAppConnection } from './wa/connection.js'
+import { downloadPort } from './wa/media.js'
 import { SendGuard } from './wa/send.js'
 
 // Session files and the database must never be readable by other users.
@@ -102,6 +103,16 @@ const conn = new WhatsAppConnection({
   },
 })
 
+/**
+ * Downloads a received media message. Expired media is sent again only by downloadPort, and only when get_media allows it.
+ * The Baileys type requires a reuploadRequest, so one is given that always refuses: Baileys never re-sends on its own.
+ */
+const mediaLog = pino({ level: 'silent' })
+const refuseReupload = async () => {
+  throw new Error('media is re-sent only by the download port, when get_media allows it')
+}
+const downloadMedia = downloadPort((msg) => downloadMediaMessage(msg, 'buffer', {}, { logger: mediaLog, reuploadRequest: refuseReupload }))
+
 const httpServer = createHttpServer({
   token: config.token,
   linkToken: config.linkToken,
@@ -110,7 +121,19 @@ const httpServer = createHttpServer({
   localPort: config.publicHost ? null : config.port,
   log,
   link: conn,
-  createMcp: () => createMcpServer({ store, conn, guard, antiban, timeZone: config.timeZone, outboxDir: outboxDir() }),
+  createMcp: () =>
+    createMcpServer({
+      store,
+      conn,
+      guard,
+      antiban,
+      timeZone: config.timeZone,
+      outboxDir: outboxDir(),
+      downloadMedia,
+      mediaMaxBytes: config.mediaMaxBytes,
+      mediaInlineMaxBytes: config.mediaInlineMaxBytes,
+      allowGroupAdmin: config.allowGroupAdmin,
+    }),
 })
 
 function prune() {
