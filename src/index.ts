@@ -48,6 +48,11 @@ const guard = new SendGuard(store, {
 const outboxDir = (): string => {
   const dir = path.join(config.dataDir, 'outbox')
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    if (fs.lstatSync(dir).isDirectory()) fs.chmodSync(dir, 0o700) // não segue symlink e corrige pasta já existente
+  } catch {
+    /* a pasta pode sumir entre o mkdir e o chmod: a leitura recusa depois */
+  }
   return dir
 }
 

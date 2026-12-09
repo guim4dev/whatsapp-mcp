@@ -22,26 +22,28 @@ export function readOutboxFile(dir: string, file: string, maxBytes: number): Out
   if (!PLAIN_NAME.test(file) || file.includes('..')) {
     throw new OutboxError('file must be a plain file name in the outbox folder (letters, digits, dot, dash, underscore)')
   }
-  const base = fs.realpathSync(dir)
-  const full = path.join(base, file)
-  let before: fs.Stats
+  let base: string
   try {
-    before = fs.lstatSync(full)
-  } catch {
-    throw new OutboxError('file not found in the outbox folder')
+    const dirStat = fs.lstatSync(dir)
+    if (!dirStat.isDirectory()) throw new OutboxError('outbox is not a directory')
+    base = fs.realpathSync(dir)
+  } catch (err) {
+    if (err instanceof OutboxError) throw err
+    throw new OutboxError('outbox is not a directory')
   }
-  if (!before.isFile()) throw new OutboxError('file is not a regular file')
+  const full = path.join(base, file)
   let fd: number
   try {
-    // O_NOFOLLOW: a symlink at the last component fails to open. O_NONBLOCK: a FIFO cannot hang the server.
     fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
-  } catch {
-    throw new OutboxError('file could not be opened as a regular file (symlinks are refused)')
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ELOOP') throw new OutboxError('file is not a regular file (symlink)')
+    throw new OutboxError('file not found in the outbox folder')
   }
   try {
     const st = fs.fstatSync(fd)
     if (!st.isFile()) throw new OutboxError('file is not a regular file')
-    if (st.nlink !== 1) throw new OutboxError('file has more than one link and is refused')
+    if (st.nlink !== 1) throw new OutboxError('file must be a single-link regular file')
     if (st.size === 0 || st.size > maxBytes) throw new OutboxError(`file must have 1 to ${maxBytes} bytes`)
     const bytes = Buffer.alloc(st.size)
     let read = 0
