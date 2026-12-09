@@ -68,8 +68,14 @@ for token in mcp-token link-token; do
 done
 
 # Env do serviço, regravado a partir dos arquivos de token (o mesmo conteúdo em toda execução).
+# A política de envio sai, nesta ordem: variável de ambiente do instalador, valor já gravado no env,
+# padrão (envio ligado para qualquer destino). Reinstalar não desliga mais o envio.
 mcp_token="$(<"$CONF/mcp-token")"
 link_token="$(<"$CONF/link-token")"
+env_atual() { [ -f "$CONF/env" ] && sed -n "s/^$1=//p" "$CONF/env" | tail -n 1; }
+allow_send="${ALLOW_SEND:-$(env_atual ALLOW_SEND)}"
+send_allowlist="${SEND_ALLOWLIST:-$(env_atual SEND_ALLOWLIST)}"
+allow_group_admin="${ALLOW_GROUP_ADMIN:-$(env_atual ALLOW_GROUP_ADMIN)}"
 {
   printf 'MCP_TOKEN=%s\n' "$mcp_token"
   printf 'LINK_TOKEN=%s\n' "$link_token"
@@ -77,7 +83,9 @@ link_token="$(<"$CONF/link-token")"
   printf 'PORT=%s\n' "$PORT"
   printf 'DATA_DIR=%s\n' "$DATA"
   printf 'TRUST_PROXY=false\n'
-  printf 'ALLOW_SEND=false\n'
+  printf 'ALLOW_SEND=%s\n' "${allow_send:-true}"
+  printf 'SEND_ALLOWLIST=%s\n' "${send_allowlist:-*}"
+  [ -n "$allow_group_admin" ] && printf 'ALLOW_GROUP_ADMIN=%s\n' "$allow_group_admin"
   printf 'NODE_ENV=production\n'
 } > "$CONF/env.tmp"
 mv -f "$CONF/env.tmp" "$CONF/env"
