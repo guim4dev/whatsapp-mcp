@@ -98,7 +98,7 @@ O instalador:
 
 A unit limita a memória (alerta em 384 MiB, teto em 640 MiB) e usa proteções do systemd, como `ProtectSystem=strict` e `NoNewPrivileges`.
 
-Rodar o instalador de novo é seguro: os tokens não mudam. Cada execução, porém, regrava `env` com `ALLOW_SEND=false`. Se você ligou o envio nesse arquivo, ligue de novo depois do instalador.
+Rodar o instalador de novo é seguro: os tokens não mudam, e `ALLOW_SEND`, `SEND_ALLOWLIST` e `ALLOW_GROUP_ADMIN` já gravados no `env` são mantidos. Numa instalação nova, o instalador grava `ALLOW_SEND=true` e `SEND_ALLOWLIST=*` (envio ligado para qualquer destino). Para outro valor, passe a variável ao instalador, por exemplo `ALLOW_SEND=false scripts/instalar_local.sh`.
 
 Para ver o estado do serviço, rode `scripts/status_local.sh`. Ele mostra o estado, o `/healthz`, um resumo do `whatsapp_status` e a memória. Se o Node da unit sumiu (por exemplo, depois de trocar a versão do Node), o script avisa. Rode o instalador de novo nesse caso.
 
