@@ -29,7 +29,7 @@ describe('log contract', () => {
 
   it('the bind address reaches the log only from a closed set; any other address becomes "other"', () => {
     expect(strictFields({ evt: 'listening', host: '127.0.0.1', port: 3210 })).toEqual({ evt: 'listening', host: '127.0.0.1', port: 3210 })
-    expect(strictFields({ evt: 'listening', host: '100.98.172.5' })).toEqual({ evt: 'listening', host: 'other' })
+    expect(strictFields({ evt: 'listening', host: '100.64.0.10' })).toEqual({ evt: 'listening', host: 'other' })
   })
 
   it('Baileys logger forwards only level + error class, never content', () => {
