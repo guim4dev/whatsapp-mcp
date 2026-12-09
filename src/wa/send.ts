@@ -67,7 +67,7 @@ export type WriteOpts = { kind: WriteKind; text?: string }
 
 export type SendGuardOptions = {
   allowSend: boolean
-  /** Phone numbers / PN jids, exact group jids, and the explicit keyword "self" for the owner's own chat. */
+  /** Phone numbers / PN jids, exact group jids, the keyword "self" for the owner's own chat, and "*" for any valid target. */
   allowlist: string[]
   perMinute: number
   perHour: number
@@ -87,7 +87,8 @@ export type LinkBinding<B> = {
  * Policy for every write (send_message, send_image and the tools that follow them). Every check must pass:
  * 1. ALLOW_SEND is on.
  * 2. The target is an individual phone-number jid or an exact group jid that is on SEND_ALLOWLIST,
- *    or is the pinned account's own number and SEND_ALLOWLIST contains "self".
+ *    or is the pinned account's own number and SEND_ALLOWLIST contains "self",
+ *    or SEND_ALLOWLIST contains "*" (any valid target).
  * 3. Rate limits per minute, hour and day, consumed atomically before the send and persisted in
  *    the database (restarts do not reset them; a lost reply still counts and is never retried).
  * 4. One write at a time.
@@ -95,6 +96,7 @@ export type LinkBinding<B> = {
 export class SendGuard {
   private readonly allow: Set<string>
   private readonly allowSelf: boolean
+  private readonly allowAll: boolean
   private busy = false
 
   constructor(
@@ -102,9 +104,10 @@ export class SendGuard {
     private readonly opts: SendGuardOptions,
   ) {
     this.allowSelf = opts.allowlist.some((a) => a.trim().toLowerCase() === 'self')
+    this.allowAll = opts.allowlist.some((a) => a.trim() === '*')
     this.allow = new Set(
       opts.allowlist
-        .filter((a) => a.trim().toLowerCase() !== 'self')
+        .filter((a) => a.trim().toLowerCase() !== 'self' && a.trim() !== '*')
         .map(canonicalTarget)
         .filter((j): j is string => !!j),
     )
@@ -143,7 +146,7 @@ export class SendGuard {
     }
     const own = this.store.getMeta('account_pn')
     const isSelf = own !== null && own === jid
-    if (!(this.allow.has(jid) || (isSelf && this.allowSelf))) {
+    if (!(this.allowAll || this.allow.has(jid) || (isSelf && this.allowSelf))) {
       throw new SendBlocked('not_allowlisted', 'target is not on SEND_ALLOWLIST')
     }
     return jid
