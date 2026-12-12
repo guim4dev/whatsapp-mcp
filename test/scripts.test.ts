@@ -13,6 +13,7 @@ const SCRIPT = {
   instalar: path.join(ROOT, 'scripts/instalar_local.sh'),
   status: path.join(ROOT, 'scripts/status_local.sh'),
   parear: path.join(ROOT, 'scripts/parear_local.sh'),
+  politicaEnvio: path.join(ROOT, 'scripts/politica_envio.sh'),
 }
 const FAKE_BIN = path.join(ROOT, 'test/fixtures/bin')
 const PHONE = '5500000000000'
@@ -30,6 +31,78 @@ describe('scripts: syntax and lint', () => {
     const r = spawnSync('shellcheck', Object.values(SCRIPT), { encoding: 'utf8' })
     expect(r.stdout, r.stdout).toBe('')
     expect(r.status).toBe(0)
+  })
+})
+
+describe('politica_envio.sh', () => {
+  function run(envText = '', vars: Record<string, string> = {}, homeEnv = false) {
+    const temp = fs.mkdtempSync(path.join(tmpDir(), 'politica-envio-'))
+    const conf = path.join(temp, 'conf')
+    const home = path.join(temp, 'home')
+    fs.mkdirSync(conf)
+    fs.mkdirSync(home)
+    if (envText) fs.writeFileSync(path.join(conf, 'env'), envText)
+    if (homeEnv) {
+      const other = path.join(home, '.config/whatsapp-mcp')
+      fs.mkdirSync(other, { recursive: true })
+      fs.writeFileSync(path.join(other, 'env'), 'ALLOW_SEND=true\n')
+    }
+    const args = ['-i', 'PATH=/usr/bin:/bin', `HOME=${home}`, ...Object.entries(vars).map(([key, value]) => `${key}=${value}`), 'bash', '-c', `source '${SCRIPT.politicaEnvio}'; politica_envio "$1"`, '_', conf]
+    const result = spawnSync('env', args, { encoding: 'utf8' })
+    expect(result.status, result.stderr).toBe(0)
+    return result.stdout
+  }
+
+  it('uses safe defaults for a new install', () => {
+    expect(run()).toBe('ALLOW_SEND=false\nSEND_ALLOWLIST=self\n')
+  })
+
+  it.each([
+    ['keeps a numeric allowlist', 'ALLOW_SEND=true\nSEND_ALLOWLIST=self,5500000000001\n', 'ALLOW_SEND=true\nSEND_ALLOWLIST=self,5500000000001\n'],
+    ['keeps wildcard allowlist', 'ALLOW_SEND=true\nSEND_ALLOWLIST=*\n', 'ALLOW_SEND=true\nSEND_ALLOWLIST=*\n'],
+    ['keeps wildcard and synthetic group jid in order', 'NODE_ENV=production\nSEND_ALLOWLIST=*,120363000000000000@g.us\nALLOW_SEND=true\nALLOW_GROUP_ADMIN=false\n', 'ALLOW_SEND=true\nSEND_ALLOWLIST=*,120363000000000000@g.us\nALLOW_GROUP_ADMIN=false\n'],
+    ['keeps quotes and spaces exactly', 'ALLOW_SEND="true"\nSEND_ALLOWLIST="self, 5500000000001"\n', 'ALLOW_SEND="true"\nSEND_ALLOWLIST="self, 5500000000001"\n'],
+  ])('%s', (_name, saved, expected) => {
+    expect(run(saved)).toBe(expected)
+  })
+
+  it('lets environment values override saved values', () => {
+    expect(run('ALLOW_SEND=true\nSEND_ALLOWLIST=self,5500000000001\n', { ALLOW_SEND: 'false' }))
+      .toBe('ALLOW_SEND=false\nSEND_ALLOWLIST=self,5500000000001\n')
+  })
+
+  it('keeps group admin when saved and omits it when absent', () => {
+    expect(run('ALLOW_GROUP_ADMIN=true\n')).toBe('ALLOW_SEND=false\nSEND_ALLOWLIST=self\nALLOW_GROUP_ADMIN=true\n')
+    expect(run()).toBe('ALLOW_SEND=false\nSEND_ALLOWLIST=self\n')
+  })
+
+  it('defaults a missing saved allowlist to self', () => {
+    expect(run('ALLOW_SEND=true\n')).toBe('ALLOW_SEND=true\nSEND_ALLOWLIST=self\n')
+  })
+
+  it('does not read configuration under HOME', () => {
+    expect(run('', {}, true)).toBe('ALLOW_SEND=false\nSEND_ALLOWLIST=self\n')
+  })
+
+  it('does not mention HOME or the home-directory character', () => {
+    const source = fs.readFileSync(SCRIPT.politicaEnvio, 'utf8')
+    expect(source).not.toContain('HOME')
+    expect(source).not.toContain('~')
+  })
+
+  it('ignores process environment values when env -i has no policy variables', () => {
+    const oldAllowSend = process.env.ALLOW_SEND
+    const oldAllowlist = process.env.SEND_ALLOWLIST
+    try {
+      process.env.ALLOW_SEND = 'true'
+      process.env.SEND_ALLOWLIST = '*'
+      expect(run()).toBe('ALLOW_SEND=false\nSEND_ALLOWLIST=self\n')
+    } finally {
+      if (oldAllowSend === undefined) delete process.env.ALLOW_SEND
+      else process.env.ALLOW_SEND = oldAllowSend
+      if (oldAllowlist === undefined) delete process.env.SEND_ALLOWLIST
+      else process.env.SEND_ALLOWLIST = oldAllowlist
+    }
   })
 })
 
