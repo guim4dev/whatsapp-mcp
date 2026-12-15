@@ -12,7 +12,7 @@ O servidor entra no WhatsApp como **aparelho vinculado**, pelo mesmo mecanismo d
 
 ## Ferramentas
 
-O servidor expõe 27 ferramentas: leitura, mídia, mensagens, estado do chat, perfil e presença, grupos, enquetes, localização e contato. Leitura não exige envio. Toda escrita exige `ALLOW_SEND=true` e um destino na `SEND_ALLOWLIST`. Criar grupo ou mudar participantes exige também `ALLOW_GROUP_ADMIN=true`. O catálogo completo, com entradas, guardas e limites de cada ferramenta, está em [docs/tools.md](docs/tools.md).
+O servidor expõe 27 ferramentas: leitura, mídia, mensagens, estado do chat, perfil e presença, grupos, enquetes, localização e contato. Leitura não exige envio. Toda escrita exige `ALLOW_SEND=true` e um destino na `SEND_ALLOWLIST` ou `*` nela. Criar grupo ou mudar participantes exige também `ALLOW_GROUP_ADMIN=true`. O catálogo completo, com entradas, guardas e limites de cada ferramenta, está em [docs/tools.md](docs/tools.md).
 
 Saída em JSON. Datas em ISO 8601 no fuso `America/Sao_Paulo` (ex.: `2026-12-03T17:00:00-03:00`).
 Mídia: `get_media` baixa uma mídia guardada, respeitando `MEDIA_INLINE_MAX_BYTES` e `MEDIA_MAX_BYTES`. Para enviar, use `send_image` ou `send_media`.
@@ -98,7 +98,7 @@ O instalador:
 
 A unit limita a memória (alerta em 384 MiB, teto em 640 MiB) e usa proteções do systemd, como `ProtectSystem=strict` e `NoNewPrivileges`.
 
-Rodar o instalador de novo é seguro: os tokens não mudam, e `ALLOW_SEND`, `SEND_ALLOWLIST` e `ALLOW_GROUP_ADMIN` já gravados no `env` são mantidos. Numa instalação nova, o instalador grava `ALLOW_SEND=true` e `SEND_ALLOWLIST=*` (envio ligado para qualquer destino). Para outro valor, passe a variável ao instalador, por exemplo `ALLOW_SEND=false scripts/instalar_local.sh`.
+Rodar o instalador de novo mantém os tokens existentes e preserva os valores de `ALLOW_SEND`, `SEND_ALLOWLIST` e `ALLOW_GROUP_ADMIN` já gravados. Numa instalação nova, ele grava `ALLOW_SEND=false` e `SEND_ALLOWLIST=self`. Se `SEND_ALLOWLIST` não existir, o padrão é `self`. O instalador regrava o `env` só com as chaves que conhece; chaves extras escritas à mão somem na reinstalação. Para ativar o envio, passe os valores ao instalador: `ALLOW_SEND=true SEND_ALLOWLIST=<destinos> scripts/instalar_local.sh`.
 
 Para ver o estado do serviço, rode `scripts/status_local.sh`. Ele mostra o estado, o `/healthz`, um resumo do `whatsapp_status` e a memória. Se o Node da unit sumiu (por exemplo, depois de trocar a versão do Node), o script avisa. Rode o instalador de novo nesse caso.
 
@@ -136,6 +136,8 @@ Sem proxy, use `TRUST_PROXY=false`. Com o padrão `true`, o servidor exige `PUBL
 
 ## Vincular o WhatsApp
 
+### Instalação local
+
 Sem sessão salva, o servidor não conecta e não mostra QR. A janela de vínculo abre só quando você pede.
 
 **Pelo navegador** (funciona nas duas formas de instalação):
@@ -150,11 +152,18 @@ Sem sessão salva, o servidor não conecta e não mostra QR. A janela de víncul
 
 **Pelo terminal** (só com o serviço do systemd): `scripts/parear_local.sh` pede o número com DDI pelo teclado, sem eco, e imprime só o código de pareamento. Depois, use **Conectar com número de telefone** no celular, dentro da janela de 10 minutos.
 
-Regras do vínculo:
+Regras do vínculo local:
 
 - A primeira conta vinculada fica fixada no banco. Outra conta é desconectada e não é gravada.
 - Para trocar de conta, apague o diretório de dados (`DATA_DIR`). Você perde o histórico guardado.
 - Se o WhatsApp desvincular o aparelho, `whatsapp_status` mostra `logged_out`. Abra uma nova janela em `/link`.
+
+### CapRover
+
+1. Abra `https://whatsapp-mcp.<domínio do CapRover>/link`. Use qualquer nome e o conteúdo de `LINK_TOKEN` como senha.
+2. Clique em **Abrir janela de vínculo**.
+3. Leia o QR com WhatsApp > **Aparelhos conectados** > **Conectar um aparelho**. Ou gere um código na página e use **Conectar com número de telefone**.
+4. A página mostra a conta vinculada. O histórico inicial chega em lotes nos minutos seguintes.
 
 ## Conectar aos clientes MCP
 
@@ -269,7 +278,7 @@ Use o servidor em uma máquina sua. Leia esta seção antes de expor qualquer po
 | `ALLOW_SEND` | `false` | liga o envio |
 | `SEND_ALLOWLIST` | `self` | destinos permitidos, separados por vírgula: `self`, números com DDI, jids exatos de grupo, ou `*` para qualquer destino válido |
 | `SEND_RATE_PER_MIN` / `_HOUR` / `_DAY` | 5 / 20 / 50 | limites de envio |
-| `ALLOW_GROUP_ADMIN` | `false` | liga `create_group` e `update_group_participants` (também exige `ALLOW_SEND`) |
+| `ALLOW_GROUP_ADMIN` | `false` no servidor; o instalador omite a chave | liga `create_group` e `update_group_participants` (também exige `ALLOW_SEND`) |
 | `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | tamanho máximo de arquivo em `send_media` e teto de `get_media` |
 | `MEDIA_INLINE_MAX_BYTES` | `5242880` (5 MiB) | tamanho máximo de mídia em base64 (`data_base64` e resposta de `get_media`) |
 | `RETENTION_DAYS` | `0` | 0 = guardar tudo; N = apagar mensagens mais velhas que N dias |
@@ -297,17 +306,6 @@ muda a chave do limitador (o seu IP leva 429 por 5 min), e os logs do app sem ne
 O script mexe só no app `whatsapp-mcp`: `instanceCount = 1` (duas instâncias na mesma sessão derrubam uma à outra),
 porta 3000, volume `whatsapp-mcp-data` em `/data`, HTTPS forçado, nginx próprio do app com o segredo do proxy. Ele nunca imprime senha nem token, e o tar do
 build leva só arquivos versionados.
-
-## Vincular o WhatsApp
-
-Na instalação local, use `scripts/parear_local.sh` (seção "Rodar na omarchy (local)"). Os passos abaixo são do CapRover.
-
-1. Abra `https://whatsapp-mcp.<domínio do CapRover>/link`. Usuário: qualquer; senha: o conteúdo de
-   `~/.config/whatsapp-mcp/link-token`.
-2. Clique em **Abrir janela de vínculo**.
-3. No celular: WhatsApp > **Aparelhos conectados** > **Conectar um aparelho** e leia o QR.
-   Ou: informe o número na página, gere o código e use **Conectar com número de telefone**.
-4. A página mostra "Conectado como …1234". O histórico inicial chega em lotes nos minutos seguintes.
 
 ## Usar no Claude Code
 
