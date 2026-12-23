@@ -102,7 +102,7 @@ describe('receiving counters (rev 2)', () => {
     expect(h.ing.receiving.undecryptedPending).toBe(0)
   })
 
-  it('messages.reaction event counts at arrival clock time, not senderTimestampMs', () => {
+  it('messages.reaction event from a third party counts at arrival clock time, not senderTimestampMs', () => {
     const h = harness()
     h.tick(9000)
     h.ev.emit('messages.reaction', [
@@ -112,6 +112,18 @@ describe('receiving counters (rev 2)', () => {
       },
     ])
     expect(h.ing.receiving.lastInboundMs).toBe(T0 + 9000)
+  })
+
+  it('messages.reaction event of our own reaction does not count', () => {
+    const h = harness()
+    h.tick(9000)
+    h.ev.emit('messages.reaction', [
+      {
+        key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: ALICE_PN },
+        reaction: { text: '👍', key: { remoteJid: GROUP, id: 'RG2', fromMe: true, participant: null }, senderTimestampMs: 1 },
+      },
+    ])
+    expect(h.ing.receiving.lastInboundMs).toBeNull()
   })
 
   it('messaging-history.set does not count', () => {

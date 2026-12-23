@@ -274,7 +274,10 @@ export class Ingestor {
     }
   }
 
-  /** messages.reaction counts as inbound; the receipt time is the clock, never the message timestamp. */
+  /**
+   * messages.reaction counts as inbound; the receipt time is the clock, never the message timestamp.
+   * Our own reaction (reaction.key.fromMe) also emits this event and does not count as received.
+   */
   private noteReactions(items: unknown): void {
     if (!Array.isArray(items)) return
     for (const raw of items) {
@@ -282,6 +285,8 @@ export class Ingestor {
         if (!raw || typeof raw !== 'object') continue
         const item = raw as Partial<ReactionEventLike>
         if (!item.key || typeof item.key !== 'object' || !item.reaction || typeof item.reaction !== 'object') continue
+        const reactionKey = item.reaction.key
+        if (!reactionKey || typeof reactionKey !== 'object' || reactionKey.fromMe) continue
         this.lastInboundMs = this.now()
       } catch {
         /* a malformed entry is ignored; onReactions still gets the whole event */
