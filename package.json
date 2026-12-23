@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@whiskeysockets/baileys": "7.0.1",
+    "@whiskeysockets/baileys": "7.2.4",
     "baileys-antiban": "3.8.1",
     "pino": "^10.4.0",
     "qrcode": "^1.5.4",

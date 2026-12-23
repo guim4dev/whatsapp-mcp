@@ -56,8 +56,9 @@ Mídia: `get_media` baixa uma mídia guardada, respeitando `MEDIA_INLINE_MAX_BYT
   antigo pode continuar apontando para a sessão anterior; restaure a escrita do volume antes de reiniciar.
 - **Logs** só com código de evento e campos permitidos: sem corpo de mensagem, nome, número (nem parcial),
   JID, QR, código de pareamento, cabeçalho ou token. O log do Baileys vira só uma linha com o tipo do erro.
-- **Saída do processo fechada.** Dependências escrevem direto no console (o libsignal imprime a sessão inteira,
-  com chaves, ao girar sessão). No boot, antes de qualquer dependência, `src/quiet.ts` troca todo `console.*`,
+- **Saída do processo fechada.** Dependências podem escrever direto no console (versões antigas do libsignal
+  imprimiam a sessão inteira, com chaves, ao girar sessão). No boot, antes de qualquer dependência,
+  `src/quiet.ts` troca todo `console.*`,
   `process.stdout.write`, `process.stderr.write` e o aviso padrão do Node por um contador. Só o nosso logger
   escreve (direto no descritor 1). O log mostra `stray_output` com o tipo e a contagem, nunca o conteúdo.
 - **Arquivos:** processo com `umask 077`; épocas em `/data/auth/epochs` (700), arquivos de sessão 600, banco 600;

@@ -7,9 +7,9 @@ import type { Store } from '../db.js'
 
 export type LinkState = 'awaiting_link' | 'connecting' | 'open' | 'logged_out'
 /**
- * What the saved creds mean (Baileys 7.0.1):
+ * What the saved creds mean (Baileys 7.2.4):
  * - none: nothing paired.
- * - provisional: requestPairingCode wrote creds.me (socket.js:596-606) or the link code was accepted
+ * - provisional: requestPairingCode wrote creds.me or the link code was accepted
  *   (registered=true), but pair-success never delivered the signed device identity (creds.account).
  *   Never a session: it is wiped when its window ends, at boot, and when a new window opens.
  * - confirmed: pair-success happened (configureSuccessfulPairing sets creds.account and creds.me).
@@ -131,7 +131,7 @@ export type ConnectionDeps = {
 
 /**
  * Wraps the auth state handed to the socket: Baileys writes and deletes key files through keys.set
- * (socket.js:776 and the signal store) outside creds.update. Every key read/write/clear requires the lease
+ * (the auth-state store and the signal store) outside creds.update. Every key read/write/clear requires the lease
  * AND the socket's generation; a socket of an older generation or of an instance that lost the lease cannot
  * touch the session files. A failed key write is dropped and logged only once it is no longer allowed;
  * while it is still allowed (ENOSPC, EIO) the error reaches Baileys.

@@ -2,8 +2,8 @@
  * Output guard. MUST be the first import of index.ts, so it runs before Baileys, libsignal or any other
  * dependency is evaluated.
  *
- * Dependencies write straight to the console: libsignal's SessionRecord.closeSession/openSession call
- * console.info with the whole SessionEntry (rootKey, privKey, chains). Our pino logger never sees that path.
+ * Dependencies can write straight to the console (libsignal 6.x did: its SessionRecord.closeSession/openSession
+ * logged the whole SessionEntry with rootKey, privKey and chains). Our pino logger never sees that path.
  * So no JavaScript code may write to stdout/stderr except our logger, which writes to fd 1 directly
  * (pino.destination, see index.ts) and therefore does not go through process.stdout.write:
  * - every console method becomes a counter;

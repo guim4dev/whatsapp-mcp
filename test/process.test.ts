@@ -216,8 +216,9 @@ describe('process output (r3856 ALTA 3): no key material on stdout/stderr', () =
     // the interception happened and was counted, without content
     const stray = out.trim().split('\n').map((l) => JSON.parse(l)).filter((o) => o.evt === 'stray_output')
     for (const kind of ['console', 'stdout', 'stderr', 'warning']) expect(stray.some((o) => o.mod === kind && o.count > 0), kind).toBe(true)
-    // closeSession x2, openSession x2, prune, plus 6 direct console calls: every one was counted
-    expect(stray.filter((o) => o.mod === 'console').reduce((n, o) => n + o.count, 0)).toBeGreaterThanOrEqual(11)
+    // 8 direct console calls in signal-rotation.mjs; libsignal 7 itself no longer logs session state to console.
+    const consoleTotal = stray.filter((o) => o.mod === 'console').reduce((n, o) => n + o.count, 0)
+    expect(consoleTotal).toBeGreaterThanOrEqual(8)
     for (const [name, re] of KEY_PATTERNS) expect(re.test(out), `${name}: ${re}`).toBe(false)
     for (const line of out.trim().split('\n')) {
       const o = JSON.parse(line) // nothing but our structured lines
