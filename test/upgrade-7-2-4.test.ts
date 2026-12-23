@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { createRequire } from 'node:module'
 import { describe, expect, it, vi } from 'vitest'
 import { BufferJSON, makeCacheableSignalKeyStore, prepareWAMessageMedia, useMultiFileAuthState } from '@whiskeysockets/baileys'
@@ -91,9 +92,11 @@ describe('Baileys 7.2.4', () => {
     expect(sessionStatus(reopened.state.creds)).toBe('confirmed')
   })
 
-  it('prepares image, video and voice without sharp, music-metadata, jimp or audio-decode, only through the logger', async () => {
+  it('prepares image, video and voice with sharp and without jimp, music-metadata or audio-decode, only through the logger', async () => {
     const req = createRequire(import.meta.url)
-    for (const pkg of ['sharp', 'jimp', 'music-metadata', 'audio-decode']) {
+    expect(req.resolve('sharp')).toContain('sharp')
+    expect(JSON.parse(fs.readFileSync(path.join(__dirname, '../node_modules/sharp/package.json'), 'utf8')).version).toBe('0.35.6')
+    for (const pkg of ['jimp', 'music-metadata', 'audio-decode']) {
       expect(() => req.resolve(pkg), pkg).toThrow()
     }
     const { log, lines } = captureLogger()
@@ -122,17 +125,28 @@ describe('Baileys 7.2.4', () => {
     }) as typeof process.stderr.write)
     const warningSpy = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
     try {
-      const image = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)])
+      const { buffer: validImage, width: width, height: height } = syntheticPng(4, 3)
       const preparedImage = await prepareWAMessageMedia(
-        { image, mimetype: 'image/png', caption: 'imagem sintetica' },
+        { image: validImage, mimetype: 'image/png', caption: 'imagem sintetica' },
         { logger, upload },
       )
       expect(preparedImage.imageMessage?.mimetype).toBe('image/png')
       expect(preparedImage.imageMessage?.caption).toBe('imagem sintetica')
-      // Without sharp/jimp the thumbnail and dimensions are lost; the image still goes out.
-      expect(preparedImage.imageMessage?.jpegThumbnail ?? null).toBeNull()
-      expect(preparedImage.imageMessage?.width ?? null).toBeNull()
-      expect(preparedImage.imageMessage?.height ?? null).toBeNull()
+      // With sharp the PNG gets a JPEG thumbnail and its dimensions.
+      expect(preparedImage.imageMessage?.width).toBe(width)
+      expect(preparedImage.imageMessage?.height).toBe(height)
+      expect(preparedImage.imageMessage?.jpegThumbnail?.length).toBeGreaterThan(0)
+
+      const invalidImage = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)])
+      const preparedInvalid = await prepareWAMessageMedia(
+        { image: invalidImage, mimetype: 'image/png', caption: 'imagem invalida' },
+        { logger, upload },
+      )
+      // A corrupt image still goes out; only its thumbnail/dimensions are absent.
+      expect(preparedInvalid.imageMessage?.mimetype).toBe('image/png')
+      expect(preparedInvalid.imageMessage?.jpegThumbnail ?? null).toBeNull()
+      expect(preparedInvalid.imageMessage?.width ?? null).toBeNull()
+      expect(preparedInvalid.imageMessage?.height ?? null).toBeNull()
 
       const preparedVideo = await prepareWAMessageMedia(
         { video: syntheticMp4(), mimetype: 'video/mp4', caption: 'video sintetico' },
@@ -153,7 +167,7 @@ describe('Baileys 7.2.4', () => {
       // Duration still comes from the built-in Ogg/Opus reader; waveform needs audio-decode and is lost.
       expect(preparedVoice.audioMessage?.seconds).toBe(2)
       expect(preparedVoice.audioMessage?.waveform ?? null).toBeNull()
-      expect(uploads).toBe(3)
+      expect(uploads).toBe(4)
     } finally {
       for (const spy of consoleSpies) spy.mockRestore()
       stdoutSpy.mockRestore()
@@ -167,6 +181,54 @@ describe('Baileys 7.2.4', () => {
     for (const line of lines) expect(JSON.parse(line)).toMatchObject({ mod: 'baileys', evt: 'baileys_log' })
   })
 })
+
+/** A tiny synthetic valid RGB PNG made by hand (zlib stream + CRC), so the test does not depend on sharp to build it. */
+function syntheticPng(width: number, height: number): { buffer: Buffer; width: number; height: number } {
+  const crcTable = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    crcTable[n] = c >>> 0
+  }
+  const crc32 = (buf: Buffer): number => {
+    let c = 0xffffffff
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(data.length, 0)
+    const name = Buffer.from(type, 'latin1')
+    const crc = Buffer.alloc(4)
+    crc.writeUInt32BE(crc32(Buffer.concat([name, data])), 0)
+    return Buffer.concat([len, name, data, crc])
+  }
+  const raw = Buffer.alloc((width * 3 + 1) * height)
+  for (let y = 0; y < height; y++) {
+    const off = y * (width * 3 + 1)
+    raw[off] = 0
+    for (let x = 0; x < width; x++) {
+      raw[off + 1 + x * 3] = x * 40
+      raw[off + 2 + x * 3] = y * 60
+      raw[off + 3 + x * 3] = 90
+    }
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  return {
+    buffer: Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk('IHDR', ihdr),
+      chunk('IDAT', zlib.deflateSync(raw)),
+      chunk('IEND', Buffer.alloc(0)),
+    ]),
+    width,
+    height,
+  }
+}
 
 /** A tiny synthetic MP4: ftyp + moov(mvhd 3 s, trak/tkhd 640x360, trak/mdia/hdlr vide). */
 function syntheticMp4(): Buffer {
