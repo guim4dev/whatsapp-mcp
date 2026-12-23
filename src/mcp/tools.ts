@@ -74,7 +74,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
     'whatsapp_status',
     {
       description:
-        'Connection state of the linked WhatsApp device (awaiting_link | connecting | open | logged_out), the linked number (masked), last stored message time, database counts, antiban and the receiving block. open only means the socket is up, not that messages are being delivered: receiving.last_inbound_at counts any inbound event (including reactions and status@broadcast) while last_message_at only covers stored messages, and receiving.undecrypted_pending is an upper bound because a retry can still recover the message. How to read receiving: open + old last_inbound_at + zero pending is inconclusive, check on the phone; pending rising means a decryption problem. Limit: when keys are missing (MISSING_KEYS) Baileys emits no event, so that failure does not show here, and there is no automatic alarm. Call this first when other tools fail.',
+        'Connection state of the linked WhatsApp device (awaiting_link | connecting | open | logged_out), the linked number (masked), last stored message time, database counts, antiban and the receiving block. open only means the socket is up, not that messages are being delivered: receiving.last_inbound_at counts any inbound event (including reactions and status@broadcast) while last_message_at only covers stored messages, and receiving.undecrypted_pending is an upper bound because a retry can still recover the message. How to read receiving: open + old last_inbound_at + zero pending is inconclusive, check on the phone; pending rising means a decryption problem. receiving.backlog is the queue signal of the open socket: pending while waiting, done when the server confirmed it finished delivering the pending notifications, stalled when the socket stayed open 2 min without that signal (the server did not finish delivering the queue; a message may be missing; a warn backlog_stalled is logged once per connection), or null when not open. Limit: when keys are missing (MISSING_KEYS) Baileys emits no event, so that failure does not show here. Call this first when other tools fail.',
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -98,6 +98,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
           undecrypted_pending: receiving.undecryptedPending,
           last_undecrypted_at: isoMs(receiving.lastUndecryptedMs),
           counting_since: isoMs(receiving.sinceMs),
+          backlog: conn.backlog,
         },
         counts: { chats: counts.chats, messages: counts.messages, contacts: counts.contacts, groups: counts.groups },
         send_enabled: guard.enabled,

@@ -178,6 +178,9 @@ export const MAX_BUFFERED_EVENTS = 10_000
 export const LOGOUT_TIMEOUT_MS = 5_000
 /** Re-check period while the anti-ban risk holds a reconnect. */
 export const RISK_RECHECK_MS = 300_000
+/** An open socket without the pending-notifications signal for this long is reported as stalled. */
+export const BACKLOG_STALLED_MS = 2 * 60_000
+export type BacklogState = 'pending' | 'done' | 'stalled' | null
 
 export class LinkError extends Error {}
 /** This instance does not hold the data-volume lease: it must not touch the WhatsApp session. */
@@ -223,6 +226,9 @@ export class WhatsAppConnection {
   private attempt = 0
   private timer: unknown = null
   private windowTimer: unknown = null
+  private backlogTimer: unknown = null
+  private backlogDoneGen = -1
+  private backlogStalledGen = -1
   private buffer: { event: string; arg: unknown; fn: (a: unknown) => void }[] = []
   /** Creds of the current socket (in memory; Baileys mutates them). */
   private creds: AuthStateLike['state']['creds'] | null = null
@@ -242,6 +248,44 @@ export class WhatsAppConnection {
   /** In-memory receipt counters of the ingestor, which lives for the whole process (a reconnect does not reset them). */
   get receiving() {
     return this.ingestor.receiving
+  }
+
+  /**
+   * Queue signal of the open socket: 'pending' while waiting for receivedPendingNotifications,
+   * 'done' once Baileys reported it, 'stalled' after BACKLOG_STALLED_MS open without it, null when not open.
+   */
+  get backlog(): BacklogState {
+    if (this.state !== 'open' || !this.socket) return null
+    const gen = this.generation
+    if (this.backlogDoneGen === gen) return 'done'
+    if (this.backlogStalledGen === gen) return 'stalled'
+    return 'pending'
+  }
+
+  private resetBacklog(): void {
+    this.clearTimer(this.backlogTimer)
+    this.backlogTimer = null
+    this.backlogDoneGen = -1
+    this.backlogStalledGen = -1
+  }
+
+  private markBacklogDone(gen: number): void {
+    if (gen !== this.generation || this.backlogDoneGen === gen) return
+    this.backlogDoneGen = gen
+    this.clearTimer(this.backlogTimer)
+    this.backlogTimer = null
+    this.deps.log.info({}, 'backlog_done')
+  }
+
+  private scheduleBacklogCheck(gen: number): void {
+    if (this.backlogDoneGen === gen) return
+    this.clearTimer(this.backlogTimer)
+    this.backlogTimer = this.setTimer(() => {
+      this.backlogTimer = null
+      if (gen !== this.generation || this.state !== 'open' || !this.socket || this.backlogDoneGen === gen || this.backlogStalledGen === gen) return
+      this.backlogStalledGen = gen
+      this.deps.log.warn({}, 'backlog_stalled')
+    }, BACKLOG_STALLED_MS)
   }
 
   private now(): number {
@@ -528,6 +572,7 @@ export class WhatsAppConnection {
 
   private async doConnect(): Promise<void> {
     const gen = ++this.generation
+    this.resetBacklog()
     const windowGen = this.windowGeneration
     const deadline = this.linkWindowUntil
     this.buffer = []
@@ -716,6 +761,7 @@ export class WhatsAppConnection {
   }
 
   private dropSocket(): void {
+    this.resetBacklog()
     const s = this.sock
     this.sock = null
     this.creds = null
@@ -727,7 +773,8 @@ export class WhatsAppConnection {
     }
   }
 
-  private onConnectionUpdate(sock: SocketLike, gen: number, u: { connection?: string; qr?: string; lastDisconnect?: { error?: any } }): void {
+  private onConnectionUpdate(sock: SocketLike, gen: number, u: { connection?: string; qr?: string; receivedPendingNotifications?: boolean; lastDisconnect?: { error?: any } }): void {
+    if (u.receivedPendingNotifications === true) this.markBacklogDone(gen)
     if (u.qr) {
       // A QR is only kept while a window is open and no pairing code was issued.
       if (this.linkWindowOpen && this.pairingRequests.length === 0) {
@@ -752,6 +799,7 @@ export class WhatsAppConnection {
     this.revokePendingSave()
     this.buffer = [] // events of an unverified identity are discarded unseen
     this.generation++
+    this.resetBacklog()
     this.sock = null
     this.creds = null
     this.qr = null
@@ -854,6 +902,7 @@ export class WhatsAppConnection {
       }
     }
     this.deps.log.info({ state: 'open', count: held.length }, 'whatsapp_open')
+    this.scheduleBacklogCheck(gen)
     this.refreshGroups(sock, gen).catch((err) => this.deps.log.warn({ err }, 'group_refresh_failed'))
   }
 
@@ -869,6 +918,7 @@ export class WhatsAppConnection {
     const action = classifyDisconnect(code)
     this.lastDisconnect = { code: code ?? null, action, at: this.now() }
     this.generation++
+    this.resetBacklog()
     this.sock = null
     this.creds = null
     this.qr = null
@@ -994,6 +1044,7 @@ export class WhatsAppConnection {
   stop(): void {
     this.stopped = true
     this.generation++
+    this.resetBacklog()
     this.clearTimer(this.timer)
     this.clearTimer(this.windowTimer)
     this.dropSocket()

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Disconnect, LINK_WINDOW_MS, LOGOUT_TIMEOUT_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
+import { BACKLOG_STALLED_MS, Disconnect, LINK_WINDOW_MS, LOGOUT_TIMEOUT_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
 import { ALICE_PN, CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
@@ -380,6 +380,105 @@ describe('WhatsAppConnection', () => {
     expect(t.conn.receiving.sinceMs).toBe(before.sinceMs)
     expect(t.conn.receiving.undecryptedPending).toBe(0)
     expect(t.conn.receiving.lastInboundMs).toBe(before.lastInboundMs! + 60_000)
+  })
+
+  it('backlog becomes done when the pending-notifications signal arrives before 2 min', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    t.last().open()
+    expect(t.conn.backlog).toBe('pending')
+    const timer = t.timers.find((x) => x.ms === BACKLOG_STALLED_MS)
+    expect(timer).toBeDefined()
+    t.tick(30_000)
+    t.last().emit('connection.update', { receivedPendingNotifications: true })
+    expect(t.conn.backlog).toBe('done')
+    expect(t.timers.find((x) => x.ms === BACKLOG_STALLED_MS)).toBeUndefined()
+    expect(t.lines.some((l) => l.includes('"backlog_done"'))).toBe(true)
+    expect(t.lines.some((l) => l.includes('"backlog_stalled"'))).toBe(false)
+  })
+
+  it('backlog becomes stalled after 2 min open without the signal, warned once per connection', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    t.last().open()
+    const timer = t.timers.find((x) => x.ms === BACKLOG_STALLED_MS)!
+    expect(timer.ms).toBe(120_000)
+    timer.fn()
+    expect(t.conn.backlog).toBe('stalled')
+    timer.fn() // a duplicate callback must not warn twice
+    const warnings = t.lines.filter((l) => l.includes('"backlog_stalled"'))
+    expect(warnings).toHaveLength(1)
+    expect(t.sockets).toHaveLength(1)
+    expect(t.conn.state).toBe('open')
+  })
+
+  it('a late pending-notifications signal after stalled moves backlog to done', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    t.last().open()
+    t.timers.find((x) => x.ms === BACKLOG_STALLED_MS)!.fn()
+    expect(t.conn.backlog).toBe('stalled')
+    t.last().emit('connection.update', { receivedPendingNotifications: true })
+    expect(t.conn.backlog).toBe('done')
+    expect(t.lines.filter((l) => l.includes('"backlog_stalled"'))).toHaveLength(1)
+    expect(t.lines.filter((l) => l.includes('"backlog_done"'))).toHaveLength(1)
+  })
+
+  it('backlog resets on disconnect and reconnect; a stale socket signal is ignored', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    t.last().open()
+    const first = t.last()
+    first.emit('connection.update', { receivedPendingNotifications: true })
+    expect(t.conn.backlog).toBe('done')
+    first.close(Disconnect.connectionLost)
+    expect(t.conn.backlog).toBeNull()
+    expect(t.timers.filter((x) => x.ms === BACKLOG_STALLED_MS)).toHaveLength(0)
+    t.timers.at(-1)!.fn()
+    await flush()
+    expect(t.sockets).toHaveLength(2)
+    expect(t.conn.backlog).toBeNull()
+    t.last().open()
+    expect(t.conn.backlog).toBe('pending')
+    first.emit('connection.update', { receivedPendingNotifications: true })
+    expect(t.conn.backlog).toBe('pending')
+    t.last().emit('connection.update', { receivedPendingNotifications: true })
+    expect(t.conn.backlog).toBe('done')
+  })
+
+  it('stop cancels the backlog timer and a stale timer callback does nothing', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    t.last().open()
+    const timer = t.timers.find((x) => x.ms === BACKLOG_STALLED_MS)!
+    t.conn.stop()
+    expect(t.conn.backlog).toBeNull()
+    expect(t.timers.filter((x) => x.ms === BACKLOG_STALLED_MS)).toHaveLength(0)
+    timer.fn()
+    expect(t.conn.backlog).toBeNull()
+    expect(t.lines.some((l) => l.includes('"backlog_stalled"'))).toBe(false)
+  })
+
+  it('accepts the pending-notifications signal before open and in the same open update', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    const sock = t.last()
+    sock.user = { id: OWNER_PN.replace('@', ':7@'), lid: undefined, name: 'Dono' }
+    sock.emit('connection.update', { receivedPendingNotifications: true })
+    expect(t.conn.backlog).toBeNull()
+    sock.emit('connection.update', { connection: 'open' })
+    expect(t.conn.state).toBe('open')
+    expect(t.conn.backlog).toBe('done')
+    expect(t.timers.filter((x) => x.ms === BACKLOG_STALLED_MS)).toHaveLength(0)
+
+    const o = setup({ registered: true })
+    await o.conn.start()
+    const same = o.last()
+    same.user = { id: OWNER_PN.replace('@', ':7@'), lid: undefined, name: 'Dono' }
+    same.emit('connection.update', { connection: 'open', receivedPendingNotifications: true })
+    expect(o.conn.state).toBe('open')
+    expect(o.conn.backlog).toBe('done')
+    expect(o.timers.filter((x) => x.ms === BACKLOG_STALLED_MS)).toHaveLength(0)
   })
 })
 

@@ -19,6 +19,7 @@ function ctxWith(sock: FakeSocket, opts: { allowSend?: boolean } = {}): ToolCont
       stopped: false,
       refused: null,
       receiving: { sinceMs: 0, lastInboundMs: null, undecryptedPending: 0, lastUndecryptedMs: null },
+      backlog: null,
       binding: () => ({ generation: 1, accountPn: OWNER_PN }),
       stillBound: () => true,
     },

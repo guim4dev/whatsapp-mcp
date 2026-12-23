@@ -228,6 +228,7 @@ describe('MCP tools end to end (official SDK client)', () => {
       minutes_since_message: null,
       undecrypted_pending: 0,
       last_undecrypted_at: null,
+      backlog: null,
     })
     expect(st0.data.receiving.counting_since).toMatch(/-03:00$/)
     expect(JSON.stringify(st0.data.receiving)).not.toMatch(/@|\d{8,}/)
@@ -249,8 +250,11 @@ describe('MCP tools end to end (official SDK client)', () => {
     expect(st.data.receiving.undecrypted_pending).toBe(1)
     expect(st.data.receiving.last_undecrypted_at).toMatch(/-03:00$/)
     expect(st.data.receiving.counting_since).toMatch(/-03:00$/)
+    expect(st.data.receiving.backlog).toBe('pending')
     expect(JSON.stringify(st.data.receiving)).not.toMatch(/@|\d{8,}/)
     expect(st.data.last_message_at).toBe('2025-12-03T13:42:00-03:00')
+    b.sockets[0]!.emit('connection.update', { receivedPendingNotifications: true })
+    expect((await call(c, 'whatsapp_status')).data.receiving.backlog).toBe('done')
     await c.close()
   })
 

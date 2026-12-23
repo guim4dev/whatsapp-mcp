@@ -24,6 +24,8 @@ export const EVENTS = new Set([
   'pairing_code_issued',
   'whatsapp_open',
   'whatsapp_closed',
+  'backlog_done',
+  'backlog_stalled',
   'whatsapp_start_failed',
   'identity_missing',
   'pairing_unconfirmed',
