@@ -336,7 +336,7 @@ describe('reactions', () => {
     const ev = new EventEmitter()
     ing.bind(ev)
     ing.onMessages([reactionUpsert(GROUP, 'R1', 'G1', '👍', { participant: ALICE_PN })])
-    // Baileys 7.0.1 (process-message.js): key = target message; reaction = reaction message (its own key, text, senderTimestampMs).
+    // Baileys 7.2.4 (process-message.js): key = target message; reaction = reaction message (its own key, text, senderTimestampMs).
     ev.emit('messages.reaction', [
       { key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: OWNER_PN }, reaction: { text: '❤️', key: { remoteJid: GROUP, id: 'R2', fromMe: false, participant: ALICE_PN }, senderTimestampMs: (T + 7) * 1000 } },
     ])

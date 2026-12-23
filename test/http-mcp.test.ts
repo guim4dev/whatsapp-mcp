@@ -218,6 +218,46 @@ describe('MCP tools end to end (official SDK client)', () => {
     await c.close()
   })
 
+  it('whatsapp_status shows the receiving block before and after linking, without a jid', async () => {
+    const b = await boot()
+    const before = await client(b.base)
+    const st0 = await call(before, 'whatsapp_status')
+    expect(st0.data.receiving).toMatchObject({
+      last_inbound_at: null,
+      minutes_since_inbound: null,
+      minutes_since_message: null,
+      undecrypted_pending: 0,
+      last_undecrypted_at: null,
+      backlog: null,
+    })
+    expect(st0.data.receiving.counting_since).toMatch(/-03:00$/)
+    expect(JSON.stringify(st0.data.receiving)).not.toMatch(/@|\d{8,}/)
+    await before.close()
+    await linkOpen(b)
+    b.sockets[0]!.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: 'status@broadcast', id: 'S1', fromMe: false }, message: { extendedTextMessage: { text: 'status sintetico' } }, messageTimestamp: 1 },
+        { key: { remoteJid: ALICE_PN, id: 'E1', fromMe: false }, messageStubType: 2, messageTimestamp: 2 },
+      ],
+    })
+    const c = await client(b.base)
+    const st = await call(c, 'whatsapp_status')
+    expect(st.data.receiving.last_inbound_at).toMatch(/-03:00$/)
+    expect(st.data.receiving.minutes_since_inbound).toBe(0)
+    expect(st.data.receiving.minutes_since_message).toBeTypeOf('number')
+    expect(st.data.receiving.minutes_since_message).toBeGreaterThanOrEqual(0)
+    expect(st.data.receiving.undecrypted_pending).toBe(1)
+    expect(st.data.receiving.last_undecrypted_at).toMatch(/-03:00$/)
+    expect(st.data.receiving.counting_since).toMatch(/-03:00$/)
+    expect(st.data.receiving.backlog).toBe('pending')
+    expect(JSON.stringify(st.data.receiving)).not.toMatch(/@|\d{8,}/)
+    expect(st.data.last_message_at).toBe('2025-12-03T13:42:00-03:00')
+    b.sockets[0]!.emit('connection.update', { receivedPendingNotifications: true })
+    expect((await call(c, 'whatsapp_status')).data.receiving.backlog).toBe('done')
+    await c.close()
+  })
+
   it('after linking: read tools return data with ISO times in America/Sao_Paulo', async () => {
     const b = await boot()
     await linkOpen(b)

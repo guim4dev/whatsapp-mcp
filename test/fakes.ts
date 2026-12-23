@@ -47,7 +47,7 @@ export class FakeSocket implements SocketLike {
     this.loggedOut = true
     await this.logoutImpl()
   }
-  /** Like Baileys 7.0.1 (lib/Socket/socket.js:596-606): writes a PROVISIONAL creds.me before the user confirms. */
+  /** Like Baileys 7.2.4 requestPairingCode: writes a PROVISIONAL creds.me before the user confirms. */
   async requestPairingCode(phone: string): Promise<string> {
     FakeSocket.pairingRequests.push({ socket: this, phone })
     this.pairingCalls.push(phone)

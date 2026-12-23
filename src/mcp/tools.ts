@@ -74,12 +74,16 @@ export function createMcpServer(ctx: ToolContext): McpServer {
     'whatsapp_status',
     {
       description:
-        'Connection state of the linked WhatsApp device (awaiting_link | connecting | open | logged_out), the linked number (masked), last stored message time and database counts. Call this first when other tools fail.',
+        'Connection state of the linked WhatsApp device (awaiting_link | connecting | open | logged_out), the linked number (masked), last stored message time, database counts, antiban and the receiving block. open only means the socket is up, not that messages are being delivered: receiving.last_inbound_at counts any inbound event (including reactions and status@broadcast) while last_message_at only covers stored messages, and receiving.undecrypted_pending is an upper bound because a retry can still recover the message. How to read receiving: open + old last_inbound_at + zero pending is inconclusive, check on the phone; pending rising means a decryption problem. receiving.backlog is the queue signal of the open socket: pending while waiting, done when the server confirmed it finished delivering the pending notifications, stalled when the socket stayed open 2 min without that signal (the server did not finish delivering the queue; a message may be missing; a warn backlog_stalled is logged once per connection), or null when not open. Limit: when keys are missing (MISSING_KEYS) Baileys emits no event, so that failure does not show here. Call this first when other tools fail.',
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     wrap(() => {
       const counts = store.counts()
+      const receiving = conn.receiving
+      const nowMs = Date.now()
+      const isoMs = (ms: number | null) => iso(ms === null ? null : Math.floor(ms / 1000))
+      const minutesSince = (sinceMs: number | null) => (sinceMs === null ? null : Math.max(0, Math.floor((nowMs - sinceMs) / 60_000)))
       return {
         state: conn.state,
         message: conn.state === 'open' ? 'connected' : stateMessage(conn.state),
@@ -87,6 +91,15 @@ export function createMcpServer(ctx: ToolContext): McpServer {
         halted: conn.stopped && conn.state !== 'open' ? 'reconnect stopped (session replaced or account blocked); owner must check /link' : undefined,
         last_disconnect: conn.lastDisconnect ? { code: conn.lastDisconnect.code, action: conn.lastDisconnect.action, at: iso(Math.floor(conn.lastDisconnect.at / 1000)) } : null,
         last_message_at: iso(counts.lastMessageTs),
+        receiving: {
+          last_inbound_at: isoMs(receiving.lastInboundMs),
+          minutes_since_inbound: minutesSince(receiving.lastInboundMs),
+          minutes_since_message: minutesSince(counts.lastMessageTs === null ? null : counts.lastMessageTs * 1000),
+          undecrypted_pending: receiving.undecryptedPending,
+          last_undecrypted_at: isoMs(receiving.lastUndecryptedMs),
+          counting_since: isoMs(receiving.sinceMs),
+          backlog: conn.backlog,
+        },
         counts: { chats: counts.chats, messages: counts.messages, contacts: counts.contacts, groups: counts.groups },
         send_enabled: guard.enabled,
         antiban: antiban ? antiban.status(conn.reconnectHeld === true) : null,

@@ -56,8 +56,9 @@ Mídia: `get_media` baixa uma mídia guardada, respeitando `MEDIA_INLINE_MAX_BYT
   antigo pode continuar apontando para a sessão anterior; restaure a escrita do volume antes de reiniciar.
 - **Logs** só com código de evento e campos permitidos: sem corpo de mensagem, nome, número (nem parcial),
   JID, QR, código de pareamento, cabeçalho ou token. O log do Baileys vira só uma linha com o tipo do erro.
-- **Saída do processo fechada.** Dependências escrevem direto no console (o libsignal imprime a sessão inteira,
-  com chaves, ao girar sessão). No boot, antes de qualquer dependência, `src/quiet.ts` troca todo `console.*`,
+- **Saída do processo fechada.** Dependências podem escrever direto no console (versões antigas do libsignal
+  imprimiam a sessão inteira, com chaves, ao girar sessão). No boot, antes de qualquer dependência,
+  `src/quiet.ts` troca todo `console.*`,
   `process.stdout.write`, `process.stderr.write` e o aviso padrão do Node por um contador. Só o nosso logger
   escreve (direto no descritor 1). O log mostra `stray_output` com o tipo e a contagem, nunca o conteúdo.
 - **Arquivos:** processo com `umask 077`; épocas em `/data/auth/epochs` (700), arquivos de sessão 600, banco 600;
@@ -157,6 +158,7 @@ Regras do vínculo local:
 - A primeira conta vinculada fica fixada no banco. Outra conta é desconectada e não é gravada.
 - Para trocar de conta, apague o diretório de dados (`DATA_DIR`). Você perde o histórico guardado.
 - Se o WhatsApp desvincular o aparelho, `whatsapp_status` mostra `logged_out`. Abra uma nova janela em `/link`.
+- O bloco `receiving` de `whatsapp_status` mostra se as mensagens estão chegando: `open` não prova entrega; `last_inbound_at` conta qualquer evento recebido (inclusive reações e status@broadcast), enquanto `last_message_at` só muda com mensagem guardada; `undecrypted_pending` são as mensagens que falharam a decifragem e ainda não voltaram, um teto porque um novo envio pode ser decifrado. `open` com recebimento antigo e zero pendentes é inconclusivo (confira no celular); pendentes subindo indica problema de decifragem. O `backlog` é o sinal de fila do socket aberto: `pending` enquanto espera, `done` quando o servidor confirmou o fim da entrega, `stalled` quando o socket ficou 2 min aberto sem o sinal (o servidor não terminou de entregar a fila; pode haver mensagem faltando; o log grava o aviso `backlog_stalled` uma vez por conexão). Quando faltam chaves (MISSING_KEYS) o Baileys não emite evento e a falha não aparece aqui.
 
 ### CapRover
 

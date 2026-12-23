@@ -54,6 +54,24 @@ export type ReactionEventLike = {
 export const PROTOCOL_REVOKE = 0
 export const PROTOCOL_MESSAGE_EDIT = 14
 export const STUB_REVOKE = 1
+export const STUB_CIPHERTEXT = 2
+
+/** In-memory receipt counters of this process, in ms of the injected clock. */
+export type ReceivingState = {
+  sinceMs: number
+  lastInboundMs: number | null
+  undecryptedPending: number
+  lastUndecryptedMs: number | null
+}
+
+const MAX_PENDING_UNDECRYPTED = 1000
+
+/** True when the message carries something to process (text, media, reaction, protocol, ...); a stub does not. */
+function hasContent(message: Record<string, any> | null | undefined): boolean {
+  if (!message || typeof message !== 'object') return false
+  const m = unwrap(message)
+  return !!m && Object.keys(m).some((k) => m[k] !== null && m[k] !== undefined)
+}
 
 export function toNum(v: Longish): number | null {
   if (v === null || v === undefined) return null
@@ -173,17 +191,108 @@ function isPn(jid: string | null | undefined): jid is string {
 
 /** Strips the device part: "123:4@s.whatsapp.net" -> "123@s.whatsapp.net". */
 export function normalizeJid(jid: string | null | undefined): string | null {
-  if (!jid) return null
+  if (!jid || typeof jid !== 'string') return null
   const [user = '', server = ''] = jid.split('@')
   const bare = user.split(':')[0]
   return server ? `${bare}@${server}` : bare ?? null
 }
 
 export class Ingestor {
+  private readonly now: () => number
+  private readonly sinceMs: number
+  private lastInboundMs: number | null = null
+  private readonly pending = new Map<string, number>()
+  private lastUndecryptedMs: number | null = null
+
   constructor(
     private readonly store: Store,
     private readonly log?: Logger,
-  ) {}
+    now: () => number = Date.now,
+  ) {
+    this.now = now
+    this.sinceMs = now()
+  }
+
+  get receiving(): ReceivingState {
+    return {
+      sinceMs: this.sinceMs,
+      lastInboundMs: this.lastInboundMs,
+      undecryptedPending: this.pending.size,
+      lastUndecryptedMs: this.lastUndecryptedMs,
+    }
+  }
+
+  /** Key of a message that could not be decrypted: normalized chat, id and normalized participant. */
+  private pendingKeyOf(key: WAKeyLike): string | null {
+    const chat = normalizeJid(key.remoteJid)
+    const id = key.id
+    if (!chat || typeof id !== 'string' || !id) return null
+    return JSON.stringify([chat, id, normalizeJid(key.participant)])
+  }
+
+  private addPending(pk: string, at: number): void {
+    if (!this.pending.has(pk)) {
+      this.pending.set(pk, at)
+      if (this.pending.size > MAX_PENDING_UNDECRYPTED) {
+        const oldest = this.pending.keys().next().value
+        if (oldest !== undefined) this.pending.delete(oldest)
+      }
+    }
+    this.lastUndecryptedMs = at
+  }
+
+  /**
+   * Receives a messages.upsert batch. A message with content counts as inbound (third-party notify or append,
+   * fromMe notify) and clears a pending undecrypted entry with the same key; fromMe append is the echo of our
+   * own send and does not count. A CIPHERTEXT stub (stub type 2, no content) never counts as inbound and only
+   * enters the pending map once; status@broadcast stubs never enter it. Malformed entries are skipped.
+   */
+  private noteInbound(messages: unknown, type: unknown): void {
+    if (!Array.isArray(messages)) return
+    for (const raw of messages) {
+      try {
+        if (!raw || typeof raw !== 'object') continue
+        const m = raw as Partial<WAMessageLike>
+        const key = m.key && typeof m.key === 'object' ? m.key : null
+        if (!key) continue
+        const chat = normalizeJid(key.remoteJid)
+        const id = key.id
+        if (!chat || typeof id !== 'string' || !id) continue
+        const pk = this.pendingKeyOf(key)
+        if (!pk) continue
+        const at = this.now()
+        if (hasContent(m.message)) {
+          this.pending.delete(pk)
+          if (key.fromMe && type === 'append') continue
+          this.lastInboundMs = at
+        } else if (m.messageStubType === STUB_CIPHERTEXT && chat !== 'status@broadcast') {
+          this.addPending(pk, at)
+        }
+      } catch {
+        /* a malformed entry is ignored; onMessages still gets the whole event */
+      }
+    }
+  }
+
+  /**
+   * messages.reaction counts as inbound; the receipt time is the clock, never the message timestamp.
+   * Our own reaction (reaction.key.fromMe) also emits this event and does not count as received.
+   */
+  private noteReactions(items: unknown): void {
+    if (!Array.isArray(items)) return
+    for (const raw of items) {
+      try {
+        if (!raw || typeof raw !== 'object') continue
+        const item = raw as Partial<ReactionEventLike>
+        if (!item.key || typeof item.key !== 'object' || !item.reaction || typeof item.reaction !== 'object') continue
+        const reactionKey = item.reaction.key
+        if (!reactionKey || typeof reactionKey !== 'object' || reactionKey.fromMe) continue
+        this.lastInboundMs = this.now()
+      } catch {
+        /* a malformed entry is ignored; onReactions still gets the whole event */
+      }
+    }
+  }
 
   private mapPair(a: string | null | undefined, b: string | null | undefined): void {
     const x = normalizeJid(a)
@@ -250,14 +359,17 @@ export class Ingestor {
 
   onMessages(messages: WAMessageLike[]): void {
     this.store.transaction(() => {
-      for (const m of messages) this.message(m)
+      for (const m of messages) {
+        if (!m || typeof m !== 'object') continue
+        this.message(m)
+      }
     })
   }
 
   private message(m: WAMessageLike): void {
     const chatJid = normalizeJid(m.key?.remoteJid)
     const id = m.key?.id
-    if (!chatJid || !id || chatJid === 'status@broadcast') return
+    if (!chatJid || typeof id !== 'string' || !id || chatJid === 'status@broadcast') return
     this.mapPair(m.key.remoteJid, m.key.remoteJidAlt)
     this.mapPair(m.key.participant, m.key.participantAlt)
 
@@ -372,7 +484,11 @@ export class Ingestor {
       }
     }
     ev.on('messaging-history.set', safe('history', (a) => this.onHistorySet(a)))
-    ev.on('messages.upsert', safe('upsert', (a) => this.onMessages(a.messages ?? [])))
+    ev.on('messages.upsert', safe('upsert', (a) => {
+      const messages = a?.messages
+      this.noteInbound(messages, a?.type)
+      this.onMessages(Array.isArray(messages) ? messages : [])
+    }))
     ev.on('messages.update', safe('update', (a) => this.onMessageUpdates(a)))
     ev.on('messages.delete', safe('delete', (a) => this.onMessagesDelete(a)))
     ev.on('chats.upsert', safe('chats.upsert', (a) => this.onChats(a)))
@@ -383,7 +499,10 @@ export class Ingestor {
     ev.on('lid-mapping.update', safe('lid', (a) => this.onLidMapping(Array.isArray(a) ? a : [a])))
     ev.on('groups.upsert', safe('groups.upsert', (a) => this.onGroups(a)))
     ev.on('groups.update', safe('groups.update', (a) => this.onGroups(a)))
-    ev.on('messages.reaction', safe('messages.reaction', (a) => this.onReactions(a)))
+    ev.on('messages.reaction', safe('messages.reaction', (a) => {
+      this.noteReactions(a)
+      this.onReactions(a)
+    }))
   }
 
   onGroups(groups: { id?: string | null; subject?: string | null; owner?: string | null; desc?: string | null; size?: number | null; participants?: { id: string; admin?: string | null }[] }[]): void {
