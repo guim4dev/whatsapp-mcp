@@ -2,7 +2,7 @@ import { isoInZone } from '../time.js'
 import type { ChatRow, MessageRow, Store } from '../db.js'
 import type { AntiBanGuard } from '../wa/antiban.js'
 import type { Binding, LinkState, SocketLike, WAContent } from '../wa/connection.js'
-import { normalizeJid } from '../wa/ingest.js'
+import { normalizeJid, type ReceivingState } from '../wa/ingest.js'
 import { messageKeyOf, type DownloadPort, type WAMessageKey } from '../wa/media.js'
 import { OutboxError } from '../wa/outbox.js'
 import { SendBlocked, humanDelayMs, type SendGuard, type WriteKind } from '../wa/send.js'
@@ -17,6 +17,8 @@ export type ConnectionView = {
   /** True while the automatic reconnect is held by a high antiban risk. */
   reconnectHeld?: boolean
   refused: string | null
+  /** In-memory receipt block of the connection's ingestor. */
+  receiving: ReceivingState
   binding(): Binding | null
   stillBound(b: Binding): boolean
 }

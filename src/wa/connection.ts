@@ -236,7 +236,12 @@ export class WhatsAppConnection {
   private readonly ingestor: Ingestor
 
   constructor(private readonly deps: ConnectionDeps) {
-    this.ingestor = new Ingestor(deps.store, deps.log)
+    this.ingestor = new Ingestor(deps.store, deps.log, deps.now ?? Date.now)
+  }
+
+  /** In-memory receipt counters of the ingestor, which lives for the whole process (a reconnect does not reset them). */
+  get receiving() {
+    return this.ingestor.receiving
   }
 
   private now(): number {

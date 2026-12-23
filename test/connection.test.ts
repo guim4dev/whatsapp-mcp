@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Disconnect, LINK_WINDOW_MS, LOGOUT_TIMEOUT_MS, NotOwnerError, WhatsAppConnection, backoffMs, classifyDisconnect, sessionStatus } from '../src/wa/connection.js'
 import { Store } from '../src/db.js'
 import { BufferJSON } from '@whiskeysockets/baileys'
-import { CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
+import { ALICE_PN, CONFIRMED_CREDS, FakeSocket, OWNER_PN, PROVISIONAL_CREDS, STRANGER_PN, captureLogger, deferred, fakeAuth, memStore, tmpDir } from './fakes.js'
 
 function setup(opts: { registered?: boolean; creds?: object; owner?: boolean; owns?: () => boolean; authDir?: string; initialize?: boolean; beforeCredsWrite?: () => Promise<void>; beforeKeyWrite?: () => Promise<void>; loadAuth?: (dir: string) => Promise<any>; createSocket?: (auth: any) => FakeSocket | Promise<FakeSocket>; serializeCreds?: (creds: Record<string, any>) => string; removeAuthEntry?: (file: string) => void } = {}) {
   const dir = tmpDir()
@@ -348,6 +348,38 @@ describe('WhatsAppConnection', () => {
     await flush()
     old.open()
     expect(t.conn.state).toBe('connecting')
+  })
+
+  it('receiving counters survive a reconnect', async () => {
+    const t = setup({ registered: true })
+    await t.conn.start()
+    t.last().open()
+    expect(t.conn.receiving).toEqual({ sinceMs: 1_700_000_000_000, lastInboundMs: null, undecryptedPending: 0, lastUndecryptedMs: null })
+    t.tick(5_000)
+    t.last().emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: 'status@broadcast', id: 'S1', fromMe: false }, message: { extendedTextMessage: { text: 'status sintetico' } }, messageTimestamp: 1 },
+        { key: { remoteJid: ALICE_PN, id: 'E1', fromMe: false }, messageStubType: 2, messageTimestamp: 2 },
+      ],
+    })
+    const before = t.conn.receiving
+    expect(before.lastInboundMs).toBe(1_700_000_000_000 + 5_000)
+    expect(before.undecryptedPending).toBe(1)
+    t.last().close(Disconnect.connectionLost)
+    t.timers.at(-1)!.fn()
+    await flush()
+    expect(t.sockets).toHaveLength(2)
+    expect(t.conn.receiving).toEqual(before)
+    t.tick(60_000)
+    t.last().open()
+    t.last().emit('messages.upsert', {
+      type: 'notify',
+      messages: [{ key: { remoteJid: ALICE_PN, id: 'E1', fromMe: false }, message: { conversation: 'recuperada' }, messageTimestamp: 3 }],
+    })
+    expect(t.conn.receiving.sinceMs).toBe(before.sinceMs)
+    expect(t.conn.receiving.undecryptedPending).toBe(0)
+    expect(t.conn.receiving.lastInboundMs).toBe(before.lastInboundMs! + 60_000)
   })
 })
 
